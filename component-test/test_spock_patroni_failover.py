@@ -866,15 +866,12 @@ def test_cross_wire_n1_n2(container_name, container_type):
     pguser = config["pguser"]
     pgbin  = config["pgbin"]
 
-    with zodan_sql_script.open('r') as f:
-        zodan_content = f.read()
-
     container_zodan_path = f"/tmp/{zodan_sql}"
-    exit_code, output = container.exec_run(
-        ["bash", "-c", f"cat > {container_zodan_path} << 'SQLEOF'\n{zodan_content}\nSQLEOF"],
-        user="root"
-    )
-    assert exit_code == 0, f"Failed to copy zodan SQL to container: {output.decode()}"
+    # zodan-600.sql (~144 KB) exceeds the 128 KiB single-argv limit, so stream it
+    # in via the archive API rather than an inline heredoc, which aborts with
+    # "argument list too long" (see _copy_file_to_container).
+    _copy_file_to_container(container, zodan_sql_script, container_zodan_path,
+                            msg=f"Copy {zodan_sql} to container")
 
     # Verify the file was written correctly
     exit_code, output = container.exec_run(["wc", "-l", container_zodan_path], user="root")

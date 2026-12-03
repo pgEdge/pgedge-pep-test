@@ -1172,7 +1172,7 @@ DELETE FROM {table} WHERE id = 2;
 \\set ON_ERROR_STOP on
 RESET SESSION AUTHORIZATION;
 SELECT 'FINAL_ROWS=' || count(*) FROM {table};
-""")
+""")  # nosec B608 - fixed test role and table names and the IDENTITY_SQL constant
         print(output)
         problems = scenario_problems(exit_code, output, [f"{role}/{role}"], ["INSERT", "UPDATE", "DELETE"])
         assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"

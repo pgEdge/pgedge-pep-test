@@ -26,7 +26,6 @@ because they are independent values (1.10 and 1.1 respectively).
 """
 import os
 import sys
-import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -61,7 +60,7 @@ repo = os.getenv("REPO", "release")
 upgrade_repo = os.getenv("UPGRADE_REPO", "staging")
 skip_cleanup = os.getenv("SKIP_CLEANUP", "false").lower() == "true"
 pgport = os.getenv("PG_PORT", "5432")
-pgdata = os.getenv("PG_DATA_DIR", "/tmp/n1")
+pgdata = os.getenv("PG_DATA_DIR", "/tmp/n1")  # nosec B108 - same value as PG_DATA_DIR in .env and configuration/config*.env; dedicated test containers or instances
 pg_major_version = os.getenv("PG_MAJOR_VERSION", "16")
 pldebugger_version = os.getenv(f"PGEDGE_PLDEBUGGER_{pg_major_version}_VERSION", "1.10")
 
@@ -749,7 +748,7 @@ def test_pldebugger_api_functions_present(container_name, container_type):
     print(f"\n--- pldbgapi: API functions present on {container_name} ---")
 
     output = _psql_script(container, pgbin, pguser,
-                          f"SELECT 'FNCOUNT=' || count(*) FROM pg_proc "
+                          f"SELECT 'FNCOUNT=' || count(*) FROM pg_proc "  # nosec B608 - IN list of the fixed names above
                           f"WHERE proname IN ({in_list});")
     print(output)
 

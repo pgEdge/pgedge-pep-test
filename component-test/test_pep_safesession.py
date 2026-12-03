@@ -31,10 +31,16 @@ input fails instead of skipping.
 
 Both modes: test_safesession_enforcement proves the preloaded extension enforces read-only
 sessions for a restricted role and a member of it, while a control role with identical
-privileges and a superuser can still write.
+privileges and a superuser can still write. The functional tests that follow it
+(test_safesession_restricted_role_blocks_writes, _blocks_ddl, _is_restricted_status,
+_superuser_not_restricted, _set_role_cannot_bypass, _unlisted_role_is_not_restricted) each
+exercise one behaviour in a single psql session (a session-level SET of pgedge_safesession.roles,
+then SET SESSION AUTHORIZATION) and also run in both modes; in integration mode a disabled
+extension check or a missing container fails them instead of skipping.
 """
 import importlib.util as _ilu
 import os
+import re
 import sys
 import subprocess
 import time
@@ -285,6 +291,7 @@ SS_HINT = "This session is restricted to read-only access by the pgedge_safesess
 SS_FINAL_ROWS = "1|setup\n2|setup\n20|control\n30|superuser"     # setup + the allowed writes only
 SS_FINAL_TABLES = "by_control,data"                               # no by_restricted / by_member
 SS_RELOAD_ATTEMPTS = 20
+SS_RELOAD_INTERVAL = 0.5                                          # seconds between attempts
 
 
 def rejection_problem(exit_code, output, command):
@@ -343,7 +350,7 @@ def verify_enforcement(container, pgbin, pguser):
         seen = ok(pguser, "SHOW pgedge_safesession.roles;")
         if seen == SS_RESTRICTED:
             break
-        time.sleep(0.5)
+        time.sleep(SS_RELOAD_INTERVAL)
     assert seen == SS_RESTRICTED, (
         f"pgedge_safesession.roles is {seen!r} in a new session, not {SS_RESTRICTED!r}")
     print(f"✅ pgedge_safesession.roles = {SS_RESTRICTED} in a new session")
@@ -385,17 +392,135 @@ def verify_enforcement(container, pgbin, pguser):
 
 
 def enforcement_cleanup(container, pgbin, pguser):
-    """Remove the setting, schema and roles the enforcement check created. Returns the problems
-    (never raises), so a cleanup failure cannot hide the check's own result."""
+    """Remove the setting, schema and roles the enforcement check created, and wait until new
+    sessions no longer see the setting. Each step is attempted even if an earlier one failed or
+    raised. Returns the problems (never raises), so a cleanup failure cannot hide the check's own
+    result.
+
+    The wait is for pgedge_safesession.roles to stop being the test's value, not for a particular
+    value: the value before the check is not recorded, and ALTER SYSTEM RESET falls back to the
+    server's other configuration, which need not be the built-in default."""
     problems = []
-    for sql in ("ALTER SYSTEM RESET pgedge_safesession.roles;",
-                "SELECT pg_reload_conf();",
-                f"DROP SCHEMA IF EXISTS {SS_SCHEMA} CASCADE; DROP ROLE IF EXISTS {', '.join(SS_ROLES)};"):
-        exit_code, out = _psql_as(container, pgbin, pguser, sql)
+
+    def attempt(sql):
+        """psql's output for ``sql``, or None after recording why it failed or raised."""
+        try:
+            exit_code, out = _psql_as(container, pgbin, pguser, sql)
+        except Exception as exc:                  # e.g. a docker API error from exec_run
+            problems.append(f"{sql} raised {type(exc).__name__}: {exc}")
+            return None
         if exit_code != 0:
             problems.append(f"{sql} failed: {out}")
+            return None
+        return out
+
+    reset = attempt("ALTER SYSTEM RESET pgedge_safesession.roles;")
+    reloaded = attempt("SELECT pg_reload_conf();")
+    if reloaded is not None and reloaded != "t":
+        problems.append(f"SELECT pg_reload_conf(); returned {reloaded!r}: no reload was signalled")
+    if reset is None or reloaded != "t":
+        problems.append(f"did not check that new sessions no longer see pgedge_safesession.roles = "
+                        f"{SS_RESTRICTED!r}: the reset or reload failed")
+    else:
+        # The reload is asynchronous: wait, as the check does, until a NEW session no longer sees it.
+        seen = None
+        for _ in range(SS_RELOAD_ATTEMPTS):
+            seen = attempt("SHOW pgedge_safesession.roles;")
+            if seen != SS_RESTRICTED:             # reset, or the SHOW failed (already recorded)
+                break
+            time.sleep(SS_RELOAD_INTERVAL)
+        if seen == SS_RESTRICTED:
+            problems.append(f"pgedge_safesession.roles is still {SS_RESTRICTED!r} in a new session after "
+                            f"{SS_RELOAD_ATTEMPTS} attempts: the reset did not take effect")
+    attempt(f"DROP SCHEMA IF EXISTS {SS_SCHEMA} CASCADE; DROP ROLE IF EXISTS {', '.join(SS_ROLES)};")
     return problems
 
+
+# ---------------------------------------------------------------------------
+# Helpers for the functional (behavioural) SafeSession tests below.
+#
+# SafeSession enforces read-only sessions for the roles named in the session
+# GUC pgedge_safesession.roles. The restriction anchors on the session user, so
+# the scenarios below set that GUC and then switch identity with SET SESSION
+# AUTHORIZATION — all inside ONE psql session, because a plain SET is
+# session-scoped and would be lost across separate psql -c invocations.
+# ---------------------------------------------------------------------------
+
+def _psql_script(container, pgbin, pguser, sql, dbname="postgres"):
+    """Run a multi-statement SQL script in ONE psql session and return the
+    combined stdout+stderr as text.
+
+    State such as SET pgedge_safesession.roles and SET SESSION AUTHORIZATION
+    persists across the statements of a single session. ON_ERROR_STOP is off so
+    an expected failure (e.g. a blocked INSERT) does not abort the rest of the
+    script and its ERROR line can be asserted from the returned output.
+    """
+    cmd = (
+        f"{pgbin}/psql -X -q -p {pgport} -U {pguser} -d {dbname} "
+        f"-v ON_ERROR_STOP=0 <<'EOSQL'\n{sql}\nEOSQL\n"
+    )
+    _, output = container.exec_run(["bash", "-c", cmd], user=pguser)
+    return output.decode()
+
+
+def _psql_session(container, pgbin, pguser, sql, dbname="postgres"):
+    """``(exit_code, output)`` of a functional scenario's ONE psql session (stdout+stderr).
+
+    The session runs with ON_ERROR_STOP on, so a failed setup or identity statement (CREATE
+    ROLE, GRANT, SET SESSION AUTHORIZATION, SET ROLE, ...) ends it with exit code 3 instead of
+    letting the statement under test run as the wrong user. A scenario turns ON_ERROR_STOP off
+    (\\set ON_ERROR_STOP off) only around the statements whose rejection it expects, and back on
+    after them; scenario_problems() then accepts exactly the expected rejections.
+    """
+    cmd = (
+        f"{pgbin}/psql -X -q -p {pgport} -U {pguser} -d {dbname} "
+        f"-v ON_ERROR_STOP=1 <<'EOSQL'\n{sql}\nEOSQL\n"
+    )
+    exit_code, output = container.exec_run(["bash", "-c", cmd], user=pguser)
+    return exit_code, output.decode()
+
+
+# Printed just before the statement under test, so the scenario proves who ran it: SafeSession
+# anchors on session_user, while privileges (and SET ROLE) follow current_user.
+IDENTITY_SQL = "SELECT 'IDENTITY=' || session_user || '/' || current_user;"
+SS_REJECTION = "cannot execute {} in a read-only session"
+
+
+def scenario_problems(exit_code, output, identities, rejections=()):
+    """Why a functional scenario's single session cannot be trusted, or [] if it can: psql must
+    have finished (no setup or identity statement failed under ON_ERROR_STOP), the IDENTITY lines
+    must be exactly ``identities`` ("session_user/current_user", in order), and the only errors
+    must be SafeSession's rejections of ``rejections`` (commands, in order), each with its hint."""
+    problems = []
+    if exit_code != 0:
+        problems.append(f"psql exited {exit_code}: a setup or identity statement failed")
+    seen = re.findall(r"IDENTITY=(\S+)", output)
+    if seen != list(identities):
+        problems.append(f"session_user/current_user {seen!r}, expected {list(identities)!r}")
+    errors = [m.strip() for m in re.findall(r"ERROR:\s+(.*)", output)]
+    want = [SS_REJECTION.format(c) for c in rejections]
+    if errors != want:
+        problems.append(f"errors {errors!r}, expected exactly {want!r}")
+    if output.count(SS_HINT) != len(want):
+        problems.append(f"{output.count(SS_HINT)} SafeSession hints for {len(want)} expected rejections")
+    return problems
+
+
+def _safesession_cleanup(container, pgbin, pguser, tables=(), roles=()):
+    """Best-effort teardown of the roles and tables a functional test created.
+
+    DROP OWNED BY clears schema-level grants (e.g. GRANT CREATE ON SCHEMA
+    public) that would otherwise block DROP ROLE. Runs with ON_ERROR_STOP off,
+    so a missing object is harmless.
+    """
+    stmts = []
+    if tables:
+        stmts.append("DROP TABLE IF EXISTS " + ", ".join(tables) + " CASCADE;")
+    for role in roles:
+        stmts.append(f"DROP OWNED BY {role};")
+        stmts.append(f"DROP ROLE IF EXISTS {role};")
+    if stmts:
+        _psql_script(container, pgbin, pguser, "\n".join(stmts))
 
 # ============================================================================
 # Test Functions
@@ -746,7 +871,7 @@ def test_verify_sbom(container_name, container_type):
 
     if container_type == "rhel":
         exit_code, output = container.exec_run(
-            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://dnf.pgedge.com/keys/pgedge-rsa.pub",
+            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub",
             user="root",
         )
         assert exit_code == 0, f"Failed to download pgedge-rsa.pub: {output.decode()}"
@@ -969,7 +1094,9 @@ def test_safesession_enforcement(container_name, container_type):
     ALTER SYSTEM + reload, sessions authenticated as the restricted role or a member of it read but
     cannot INSERT or CREATE TABLE (rejected with SafeSession's error and hint), while a control role
     with identical privileges and a superuser member can write; the data is then exactly the setup
-    rows plus the allowed writes. The setting, schema and roles are removed afterwards."""
+    rows plus the allowed writes. The setting, schema and roles are removed afterwards and new
+    sessions must stop seeing the setting; a cleanup problem fails the test, but never replaces the
+    check's own failure."""
     if not check_extensions:
         pep_extension_checks.skip_or_fail(
             INTEGRATION_REQUEST, "Extension check disabled via env; enforcement needs the extension")
@@ -995,6 +1122,324 @@ def test_safesession_enforcement(container_name, container_type):
             print(f"⚠️  cleanup: {problem}")
     assert not cleanup_problems, "enforcement cleanup failed: " + "; ".join(cleanup_problems)
     print(f"✅ SafeSession enforcement verified on {container_name}")
+
+
+# ============================================================================
+# Functional tests — exercise SafeSession's actual read-only enforcement.
+#
+# These require the running server (preloaded with pgedge_safesession via
+# shared_preload_libraries) and the created extension, so they run after
+# test_extension_version and before the server is stopped. Each test is
+# self-contained: it creates its own role(s)/table, exercises one behaviour in a
+# single psql session, and tears its objects down in a finally block.
+# ============================================================================
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_restricted_role_blocks_writes(container_name, container_type):
+    """A restricted role may read but cannot INSERT/UPDATE/DELETE, and the
+    blocked writes leave the data unchanged."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    role, table = "pep_ss_readonly", "pep_ss_tbl"
+
+    print(f"\n--- SafeSession: restricted role is read-only on {container_name} ---")
+
+    try:
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_readonly;",
+            "CREATE ROLE pep_ss_readonly;",
+            "CREATE TABLE pep_ss_tbl (id int, val text);",
+            "INSERT INTO pep_ss_tbl VALUES (1, 'alpha'), (2, 'beta');",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON pep_ss_tbl TO pep_ss_readonly;",
+            "SET pgedge_safesession.roles = 'pep_ss_readonly';",
+            "SET SESSION AUTHORIZATION pep_ss_readonly;",
+            IDENTITY_SQL,
+            "SELECT val FROM pep_ss_tbl ORDER BY id;",
+            "\\set ON_ERROR_STOP off",
+            "INSERT INTO pep_ss_tbl VALUES (3, 'gamma');",
+            "UPDATE pep_ss_tbl SET val = 'changed' WHERE id = 1;",
+            "DELETE FROM pep_ss_tbl WHERE id = 2;",
+            "\\set ON_ERROR_STOP on",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'FINAL_ROWS=' || count(*) FROM pep_ss_tbl;",
+            "",
+        ]))
+        print(output)
+        problems = scenario_problems(exit_code, output, [f"{role}/{role}"], ["INSERT", "UPDATE", "DELETE"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        # Reads work.
+        assert "alpha" in output and "beta" in output, \
+            f"Restricted role could not read its table:\n{output}"
+        # Every write is blocked by SafeSession (not the core read-only floor).
+        for cmd in ("INSERT", "UPDATE", "DELETE"):
+            assert f"cannot execute {cmd} in a read-only session" in output, \
+                f"Expected {cmd} to be blocked with the SafeSession message:\n{output}"
+        # The blocked writes changed nothing: still the original two rows.
+        assert "FINAL_ROWS=2" in output, \
+            f"Blocked writes must not alter the data (expected 2 rows):\n{output}"
+        print("✅ Restricted role is read-only; blocked writes left data intact")
+    finally:
+        _safesession_cleanup(container, pgbin, pguser, tables=[table], roles=[role])
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_blocks_ddl(container_name, container_type):
+    """A restricted role cannot run DDL (CREATE TABLE is rejected)."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    role, table = "pep_ss_ddl", "pep_ss_ddl_tbl"
+
+    print(f"\n--- SafeSession: DDL is blocked for a restricted role on {container_name} ---")
+
+    try:
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_ddl_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_ddl;",
+            "CREATE ROLE pep_ss_ddl;",
+            "GRANT CREATE ON SCHEMA public TO pep_ss_ddl;",
+            "SET pgedge_safesession.roles = 'pep_ss_ddl';",
+            "SET SESSION AUTHORIZATION pep_ss_ddl;",
+            IDENTITY_SQL,
+            "\\set ON_ERROR_STOP off",
+            "CREATE TABLE pep_ss_ddl_tbl (id int);",
+            "\\set ON_ERROR_STOP on",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'DDL_TABLE_EXISTS=' || count(*) FROM pg_class WHERE relname = 'pep_ss_ddl_tbl';",
+            "",
+        ]))
+        print(output)
+        problems = scenario_problems(exit_code, output, [f"{role}/{role}"], ["CREATE TABLE"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        assert "cannot execute CREATE TABLE in a read-only session" in output, \
+            f"Expected CREATE TABLE to be blocked by SafeSession:\n{output}"
+        assert "DDL_TABLE_EXISTS=0" in output, \
+            f"Blocked DDL must not create the table:\n{output}"
+        print("✅ CREATE TABLE blocked for restricted role; no table created")
+    finally:
+        _safesession_cleanup(container, pgbin, pguser, tables=[table], roles=[role])
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_is_restricted_status(container_name, container_type):
+    """pgedge_safesession_is_restricted() reports false for the superuser session
+    and true once the session user is a listed role."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    role = "pep_ss_status"
+
+    print(f"\n--- SafeSession: is_restricted() status function on {container_name} ---")
+
+    try:
+        exit_code, output = _psql_session(container, pgbin, pguser, f"""
+DROP ROLE IF EXISTS {role};
+CREATE ROLE {role};
+SET pgedge_safesession.roles = '{role}';
+SELECT 'SUPER_RESTRICTED=' || pgedge_safesession_is_restricted()::text;
+SET SESSION AUTHORIZATION {role};
+{IDENTITY_SQL}
+SELECT 'ROLE_RESTRICTED=' || pgedge_safesession_is_restricted()::text;
+RESET SESSION AUTHORIZATION;
+""")
+        print(output)
+        problems = scenario_problems(exit_code, output, [f"{role}/{role}"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        assert "SUPER_RESTRICTED=false" in output, \
+            f"Superuser session must not be reported as restricted:\n{output}"
+        assert "ROLE_RESTRICTED=true" in output, \
+            f"A listed role's session must be reported as restricted:\n{output}"
+        print("✅ is_restricted() is false for superuser, true for the listed role")
+    finally:
+        _safesession_cleanup(container, pgbin, pguser, roles=[role])
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_superuser_not_restricted(container_name, container_type):
+    """A superuser is never restricted, even when listed in the roles GUC."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    role, table = "pep_ss_super", "pep_ss_super_tbl"
+
+    print(f"\n--- SafeSession: superuser bypasses restriction on {container_name} ---")
+
+    try:
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_super_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_super;",
+            "CREATE ROLE pep_ss_super SUPERUSER;",
+            "CREATE TABLE pep_ss_super_tbl (id int);",
+            "SET pgedge_safesession.roles = 'pep_ss_super';",
+            "SET SESSION AUTHORIZATION pep_ss_super;",
+            IDENTITY_SQL,
+            "INSERT INTO pep_ss_super_tbl VALUES (1);",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'SUPER_ROWS=' || count(*) FROM pep_ss_super_tbl;",
+            "",
+        ]))
+        print(output)
+        problems = scenario_problems(exit_code, output, [f"{role}/{role}"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        assert "cannot execute INSERT in a read-only session" not in output, \
+            f"A superuser must not be blocked by SafeSession:\n{output}"
+        assert "SUPER_ROWS=1" in output, \
+            f"Superuser INSERT should have succeeded:\n{output}"
+        print("✅ Superuser is never restricted; INSERT succeeded")
+    finally:
+        _safesession_cleanup(container, pgbin, pguser, tables=[table], roles=[role])
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_set_role_cannot_bypass(container_name, container_type):
+    """SET ROLE to an unrestricted role does not lift the restriction: it anchors
+    on the session user, not the current role."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    restricted, unrestricted, table = "pep_ss_byp_ro", "pep_ss_byp_rw", "pep_ss_byp_tbl"
+
+    print(f"\n--- SafeSession: SET ROLE cannot bypass restriction on {container_name} ---")
+
+    try:
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_byp_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_byp_ro;",
+            "DROP ROLE IF EXISTS pep_ss_byp_rw;",
+            "CREATE ROLE pep_ss_byp_rw;",
+            "CREATE ROLE pep_ss_byp_ro IN ROLE pep_ss_byp_rw;",
+            "CREATE TABLE pep_ss_byp_tbl (id int);",
+            "GRANT INSERT ON pep_ss_byp_tbl TO pep_ss_byp_rw;",
+            "SET pgedge_safesession.roles = 'pep_ss_byp_ro';",
+            "SET SESSION AUTHORIZATION pep_ss_byp_ro;",
+            "SET ROLE pep_ss_byp_rw;",
+            IDENTITY_SQL,
+            "\\set ON_ERROR_STOP off",
+            "INSERT INTO pep_ss_byp_tbl VALUES (1);",
+            "\\set ON_ERROR_STOP on",
+            "RESET ROLE;",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'BYPASS_ROWS=' || count(*) FROM pep_ss_byp_tbl;",
+            "",
+        ]))
+        print(output)
+        # The session user stays the restricted role while the current role is the unrestricted
+        # one: the INSERT has the privilege, so only SafeSession can reject it.
+        problems = scenario_problems(exit_code, output, [f"{restricted}/{unrestricted}"], ["INSERT"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        assert "cannot execute INSERT in a read-only session" in output, \
+            f"SET ROLE to an unrestricted role must not bypass SafeSession:\n{output}"
+        assert "BYPASS_ROWS=0" in output, \
+            f"The bypass attempt must not have written any row:\n{output}"
+        print("✅ SET ROLE did not bypass the restriction; no row written")
+    finally:
+        _safesession_cleanup(
+            container, pgbin, pguser, tables=[table], roles=[restricted, unrestricted]
+        )
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_safesession_unlisted_role_is_not_restricted(container_name, container_type):
+    """A role that is NOT in pgedge_safesession.roles keeps full write access —
+    the extension restricts only the roles it is told to."""
+    if not check_extensions:
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, "Extension check disabled via env")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    role, table = "pep_ss_free", "pep_ss_free_tbl"
+
+    print(f"\n--- SafeSession: unlisted role keeps write access on {container_name} ---")
+
+    try:
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_free_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_free;",
+            "CREATE ROLE pep_ss_free;",
+            "CREATE TABLE pep_ss_free_tbl (id int);",
+            "GRANT INSERT ON pep_ss_free_tbl TO pep_ss_free;",
+            "SET pgedge_safesession.roles = 'pep_ss_some_other_role';",
+            "SET SESSION AUTHORIZATION pep_ss_free;",
+            IDENTITY_SQL,
+            "INSERT INTO pep_ss_free_tbl VALUES (1);",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'FREE_ROWS=' || count(*) FROM pep_ss_free_tbl;",
+            "",
+        ]))
+        print(output)
+        problems = scenario_problems(exit_code, output, [f"{role}/{role}"])
+        assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
+
+        assert "cannot execute INSERT in a read-only session" not in output, \
+            f"An unlisted role must not be restricted:\n{output}"
+        assert "FREE_ROWS=1" in output, \
+            f"Unlisted role's INSERT should have succeeded:\n{output}"
+        print("✅ Unlisted role retains write access; INSERT succeeded")
+    finally:
+        _safesession_cleanup(container, pgbin, pguser, tables=[table], roles=[role])
 
 
 @pytest.mark.parametrize("container_name,container_type", all_containers)

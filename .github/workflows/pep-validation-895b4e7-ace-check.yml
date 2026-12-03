@@ -1,0 +1,574 @@
+name: PEP 895b4e7 ACE two-case check, alma9-arm64 RPM + ubuntu2404-amd64 DEB, PG17, release (temporary)
+# Temporary, branch-scoped caller; never merged. Integration validation of ALREADY-PUBLISHED packages:
+# pgedge-ace 3.0.0-1 (GA) from the release channel, installed by exact version through pep-integration.yml at
+# the PEP promotion candidate 895b4e7dedbb258b31dc86f1a44a8ae400365d95 (main; PR #63 promotes it to v1_STABLE).
+# Integration validation only: NOT application QA, NOT a build-to-test release and NOT release-workflow validation.
+# Two cases, on the two platforms the promotion changes for ACE:
+#   - RPM el-9 arm64, which 895b4e7 runs on AlmaLinux 9 (alma9-arm64) instead of Rocky Linux 9;
+#   - DEB noble amd64 (ubuntu2404-amd64), which 895b4e7 lists as a physical container instead of an implicit
+#     opposite-arch counterpart.
+# Both also run 895b4e7's install changes on ACE: the client certificate registered with
+# `pgedge-subscription-manager install <crt>`, `dnf makecache --refresh`, and the PostgreSQL/Spock prerequisites
+# installed in one transaction. The release channel never switches the repository, so the RPM `dnf clean all`
+# after a channel switch is not exercised here.
+# RPM SBOM: the ACE test verifies the SBOM shipped in the pgedge-ace package with pgEdge's RPM signing key, which
+# 895b4e7 downloads from downloads.pgedge.com (#61). The assert requires the key download, sq naming pgEdge's RPM
+# key (primary 1D4C01A2..., signing subkey 74DA474F...) and "1 authenticated signature.".
+# Baseline: the same two packages, channel and PG major passed at PEP 9c6e993 in pgEdge/ace run 42418452985
+# (rocky9-arm64 and ubuntu2404-amd64, PG17, 21 tests, 19 passed, 2 skipped).
+# PROVISIONAL PINS: the version, file and sha256 values below come from recorded repository metadata
+# (release channel, read 2026-11-05 and 2026-11-07) and are NOT receipts. The read-only probe run 47067691294
+# (2026-12-03) confirmed them against the release indexes (listed once, same file, size and sha256, no newer ACE).
+# The pinned install still checks the sha256 against the authenticated index, so a pin that drifted fails the run.
+# Observe mode keeps failing product tests green, so `assert` checks the uploaded evidence, never job colours.
+# A green run is a package-level integration result for ACE 3.0.0 on two cells, not application QA.
+# Nothing is published, tagged or notified. Fresh run only: never re-run jobs of this run; push a new
+# commit for a new run.
+on:
+  push:
+    branches: [validate/pep-895b4e7-ace-check]
+permissions: {}
+concurrency:
+  group: validate-pep-895b4e7-ace-check
+  cancel-in-progress: false
+
+env:
+  # The frozen testcase inventory of component-test/test_pep_ace.py at the candidate (blob 6d1c582d, the same
+  # blob as at 534d1bb, 9c6e993 and f16d9f5), collected locally with pytest --collect-only; {C} is
+  # <container>-<rhel|deb>. Every case must report exactly these, once each, in this order.
+  INVENTORY_JSON: |
+    {"classname": "component-test.test_pep_ace",
+     "tests": ["test_install_prerequisites[{C}]", "test_configure_repository[{C}]", "test_component_install[{C}]",
+               "test_component_upgrade[{C}]", "test_component_package_version[{C}]", "test_ace_identity[{C}]",
+               "test_verify_bundled_files[{C}]", "test_verify_sbom[{C}]", "test_ace_help[{C}]",
+               "test_ace_binary_version[{C}]", "test_ace_functional_setup_cluster[{C}]",
+               "test_ace_functional_create_divergence[{C}]", "test_ace_functional_create_config[{C}]",
+               "test_ace_table_diff[{C}]", "test_ace_mtree_init[{C}]", "test_ace_mtree_build[{C}]",
+               "test_ace_mtree_table_diff[{C}]", "test_ace_mtree_update[{C}]", "test_ace_functional_cleanup[{C}]",
+               "test_package_uninstall[{C}]", "test_pgedge_cleanup[{C}]"],
+     "skips": {"test_component_upgrade[{C}]": "integration mode: certification never upgrades; the requested package is pinned",
+               "test_component_package_version[{C}]": "integration mode: superseded by test_ace_identity, which checks the exact requested version"}}
+  # ---- PROVISIONAL PINS (re-verify from fresh authenticated indexes before launch) ----
+  # One line per case: the single source of the matrix and of every assertion (with INVENTORY_JSON).
+  # sha256/file/size: release-channel metadata recorded 2026-11-05 (channel_meta.json) and re-read 2026-11-07
+  # (ace-meta-refresh.json, same index digests); installed with these digests at PEP 9c6e993 in run 42418452985.
+  # prereq_recorded: the newest PostgreSQL 17 and Spock 5 packages in the same recorded indexes. They are not pinned
+  # (PEP installs the newest from the channel); a different value at run time is a note, not a failure.
+  CASES_JSON: |
+    [
+      {"iid": "v895b4e7-ace-alma9-arm64-pg17-t1", "alias": "alma9-arm64", "container": "auto-alma9-arm",
+       "image": "almalinux:9", "platform": "linux/arm64", "family": "rpm", "arch": "arm64", "dist": "el9", "pg": "17",
+       "channel": "release", "package": "pgedge-ace", "version": "3.0.0", "buildnum": "1", "tag": "v3.0.0",
+       "token": "3.0.0-1.el9", "file": "pgedge-ace-3.0.0-1.el9.aarch64.rpm", "size": 6159269,
+       "sha256": "f60e464d9984753d8a413f40ccdd3020d3269b7752fb6f62e65105a45cf95240",
+       "title": "ACE · alma9-arm64 · PG17 · pgedge-ace 3.0.0-1.el9 (release)", "report": "report-rpm-ace-17.xml",
+       "prereq_recorded": {"pgedge-postgresql17-server": "17.11-1.el9", "pgedge-postgresql17-contrib": "17.11-1.el9",
+                           "pgedge-spock50_17": "5.0.13-1.el9"}},
+      {"iid": "v895b4e7-ace-ubuntu2404-amd64-pg17-t1", "alias": "ubuntu2404-amd64", "container": "auto-ubuntu2404-amd",
+       "image": "ubuntu:24.04", "platform": "linux/amd64", "family": "deb", "arch": "amd64", "dist": "noble", "pg": "17",
+       "channel": "release", "package": "pgedge-ace", "version": "3.0.0", "buildnum": "1", "tag": "v3.0.0",
+       "token": "3.0.0-1.noble", "file": "pgedge-ace_3.0.0-1.noble_amd64.deb", "size": 8305920,
+       "sha256": "db2aaa31fe2d67a3316e0e4df0b697d153caccf0754903846a45cc82fb7e803b",
+       "title": "ACE · ubuntu2404-amd64 · PG17 · pgedge-ace 3.0.0-1.noble (release)", "report": "report-deb-ace-17.xml",
+       "prereq_recorded": {"pgedge-postgresql-17": "17.11-1.noble", "pgedge-postgresql-17-spock50": "5.0.13-1.noble"}}
+    ]
+
+jobs:
+  cases:
+    name: case fixture (2 ACE cases; consistency only, no network)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.fixture.outputs.matrix }}
+    steps:
+      - name: Check the fixture and emit the matrix
+        id: fixture
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          E = os.environ
+          cases = json.loads(E["CASES_JSON"])
+          inv = json.loads(E["INVENTORY_JSON"])
+          # alias -> (family, arch, dist, container, image, platform, native arch): the two changed cells at 895b4e7.
+          cells = {"alma9-arm64": ("rpm", "arm64", "el9", "auto-alma9-arm", "almalinux:9", "linux/arm64", "aarch64"),
+                   "ubuntu2404-amd64": ("deb", "amd64", "noble", "auto-ubuntu2404-amd", "ubuntu:24.04", "linux/amd64", "amd64")}
+          # The frozen provisional pins, restated, so a one-sided edit of CASES_JSON fails here.
+          pins = {"alma9-arm64": "f60e464d9984753d8a413f40ccdd3020d3269b7752fb6f62e65105a45cf95240",
+                  "ubuntu2404-amd64": "db2aaa31fe2d67a3316e0e4df0b697d153caccf0754903846a45cc82fb7e803b"}
+          prereqs = {"rpm": ["pgedge-postgresql{pg}-server", "pgedge-postgresql{pg}-contrib", "pgedge-spock50_{pg}"],
+                     "deb": ["pgedge-postgresql-{pg}", "pgedge-postgresql-{pg}-spock50"]}
+          bad = []
+          if sorted((c["alias"], c["pg"]) for c in cases) != [("alma9-arm64", "17"), ("ubuntu2404-amd64", "17")]:
+              bad.append("case set %r" % sorted((c["alias"], c["pg"]) for c in cases))
+          for c in cases:
+              fam, arch, dist, container, image, platform, native = cells.get(c["alias"], (None,) * 7)
+              pre, _, n = c["buildnum"].rpartition("_")
+              tok = ("%s-%s.%s" % (c["version"], c["buildnum"], dist)) if fam == "rpm" else (
+                  ("%s~%s-%s.%s" % (c["version"], pre, n, dist)) if pre else ("%s-%s.%s" % (c["version"], n, dist)))
+              fname = ("pgedge-ace-%s.%s.rpm" % (tok, native)) if fam == "rpm" else ("pgedge-ace_%s_%s.deb" % (tok, native))
+              want = {"family": fam, "arch": arch, "dist": dist, "container": container, "image": image,
+                      "platform": platform, "package": "pgedge-ace", "channel": "release", "token": tok, "file": fname,
+                      "tag": "v" + c["version"] + ("-" + pre if pre else ""),
+                      "iid": "v895b4e7-ace-%s-pg%s-t1" % (c["alias"], c["pg"]),
+                      "report": "report-%s-ace-%s.xml" % (fam, c["pg"]),
+                      "title": "ACE · %s · PG%s · pgedge-ace %s (release)" % (c["alias"], c["pg"], tok)}
+              got = {k: c.get(k) for k in want}
+              if got != want:
+                  bad.append("%s: %r != %r" % (c.get("iid"), got, want))
+              if c.get("sha256") != pins.get(c["alias"]) or not re.fullmatch(r"[0-9a-f]{64}", c.get("sha256", "")):
+                  bad.append("%s: sha256 is not the provisional pin frozen for this cell" % c.get("iid"))
+              if not (isinstance(c.get("size"), int) and c["size"] > 0):
+                  bad.append("%s: size malformed" % c.get("iid"))
+              want_pre = [p.format(pg=c["pg"]) for p in prereqs.get(fam, [])]
+              if sorted(c.get("prereq_recorded") or {}) != sorted(want_pre):
+                  bad.append("%s: prereq_recorded names %r != %r" % (c.get("iid"), sorted(c.get("prereq_recorded") or {}), sorted(want_pre)))
+          if not (len(inv["tests"]) == 21 and len(set(inv["tests"])) == 21 and set(inv["skips"]) <= set(inv["tests"])
+                  and len(inv["skips"]) == 2 and all(t.count("{C}") == 1 for t in inv["tests"])):
+              bad.append("inventory is not 21 unique testcases with 2 skips among them")
+          if bad:
+              raise SystemExit("fixture problems:\n" + "\n".join(bad))
+          keep = ("iid", "package", "family", "arch", "alias", "pg", "channel", "token", "version", "buildnum", "tag", "title")
+          with open(E["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=%s\n" % json.dumps({"include": [{k: c[k] for k in keep} for c in cases]}, separators=(",", ":")))
+          print("%d cases consistent" % len(cases))
+          PY
+
+  ace:
+    name: ${{ matrix.title }}
+    needs: cases
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.cases.outputs.matrix) }}
+    uses: pgEdge/pgedge-pep-test/.github/workflows/pep-integration.yml@895b4e7dedbb258b31dc86f1a44a8ae400365d95
+    with:
+      component: ace
+      package_name: ${{ matrix.package }}
+      channel: ${{ matrix.channel }}
+      expected_version: ${{ matrix.version }}
+      expected_buildnum: ${{ matrix.buildnum }}
+      effective_tag: ${{ matrix.tag }}
+      expected_rpm: ${{ matrix.family == 'rpm' && matrix.token || '' }}
+      expected_deb: ${{ matrix.family == 'deb' && matrix.token || '' }}
+      container_alias: ${{ matrix.alias }}
+      pg_major: ${{ matrix.pg }}
+      family: ${{ matrix.family }}
+      arch: ${{ matrix.arch }}
+      scenario: certification
+      mode: observe
+      execution_mode: full
+      invocation_id: ${{ matrix.iid }}
+      pep_implementation_ref: 895b4e7dedbb258b31dc86f1a44a8ae400365d95
+    secrets:
+      # Named explicitly (never `secrets: inherit`). The certificate pair enables the gated pgEdge
+      # repositories inside the test container; the Docker Hub pair only lifts pull rate limits.
+      PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}
+      PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  assert:
+    name: assert validation evidence (2 ACE cases)
+    needs: [cases, ace]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read        # run metadata (referenced_workflows), this attempt's jobs and artifacts, called-job logs
+      contents: read       # sparse checkout of the PEP candidate's pipeline/ and configuration/
+    env:
+      CANDIDATE: 895b4e7dedbb258b31dc86f1a44a8ae400365d95
+      RESULTS_JSON: ${{ toJSON(needs) }}
+      GH_TOKEN: ${{ github.token }}
+      # One source for the download step and the assert (only this run's ACE summaries match).
+      SUMMARY_PATTERN: pep-summary-ace-*-r${{ github.run_number }}-a${{ github.run_attempt }}
+    steps:
+      - name: Check out the PEP candidate's collector and catalogs (read only)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          repository: pgEdge/pgedge-pep-test
+          ref: 895b4e7dedbb258b31dc86f1a44a8ae400365d95
+          path: pep
+          sparse-checkout: |
+            pipeline
+            configuration
+            component-test
+          persist-credentials: false
+      - name: Download this run's 2 summaries (current attempt only)
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          pattern: ${{ env.SUMMARY_PATTERN }}
+          path: summaries
+      - name: Check every case from evidence, not job colour
+        run: |
+          python3 - <<'PY'
+          import ast, fnmatch, http.client, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          E = os.environ
+          CAND, REPO = E["CANDIDATE"], E["GITHUB_REPOSITORY"]
+          RUN_ID, ATT, RUN_NO = E["GITHUB_RUN_ID"], E["GITHUB_RUN_ATTEMPT"], E["GITHUB_RUN_NUMBER"]
+          NEEDS = json.loads(E["RESULTS_JSON"])
+          CASES = json.loads(E["CASES_JSON"])
+          INV = json.loads(E["INVENTORY_JSON"])
+          for c_ in CASES:
+              param_ = "%s-%s" % (c_["container"], "rhel" if c_["family"] == "rpm" else "deb")
+              c_["tests"] = [t_.replace("{C}", param_) for t_ in INV["tests"]]
+              c_["skips"] = {t_.replace("{C}", param_): m_ for t_, m_ in INV["skips"].items()}
+          ROOT = Path("summaries")
+          SUFFIX = " / full test (install and product tests)"
+          IDENTITY = {"l2a": "proven", "l2b": "not_attempted", "l1": "proven"}
+          SUMMARY_KEYS = {"invocation_id", "execution_status", "test_verdict", "enforcement_mode",
+                          "identity_evidence", "counts", "provenance", "installed_package_sha256"}
+          PREREQS = {"rpm": ["pgedge-postgresql{pg}-server", "pgedge-postgresql{pg}-contrib", "pgedge-spock50_{pg}"],
+                     "deb": ["pgedge-postgresql-{pg}", "pgedge-postgresql-{pg}-spock50"]}
+          # config17.env at the candidate sets PG_VERSION=17.12, so the cluster always gets output_plugin_libraries;
+          # the GUC exists from these minors on, so an older installed server could not start (PR #39 is not merged).
+          GUC_MIN_MINOR = {"16": 15, "17": 11, "18": 5}
+          problems, notes, rows, details = [], [], [], {}
+
+          def check(ok, what):
+              if not ok:
+                  problems.append(what)
+              return ok
+
+          def gh(path, tries=1):
+              for i in range(tries):
+                  r = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+                  if r.returncode == 0:
+                      return r.stdout
+                  if i + 1 < tries:
+                      time.sleep(15)
+              raise RuntimeError("gh api %s failed: %s" % (path, r.stderr.strip()[:300]))
+
+          # Job logs are read as bytes over HTTPS (newer gh refuses text with colour codes). The token is an
+          # unredirected header, so it reaches api.github.com only, never the signed log URL; redirects must
+          # stay on HTTPS. Control sequences are stripped.
+          CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+          class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if urlsplit(newurl).scheme != "https":
+                      raise urllib.error.URLError("refused non-HTTPS redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          def job_log(jid, tries=4):
+              req = urllib.request.Request("https://api.github.com/repos/%s/actions/jobs/%s/logs" % (REPO, jid))
+              req.add_unredirected_header("Authorization", "Bearer " + E.get("GH_TOKEN", ""))
+              err = None
+              for i in range(tries):
+                  try:
+                      with urllib.request.build_opener(HttpsOnlyRedirect).open(req, timeout=120) as r:
+                          return CONTROL.sub("", r.read().decode("utf-8", "replace"))
+                  except (OSError, ValueError, http.client.HTTPException) as e:
+                      err = e
+                  if i + 1 < tries:
+                      time.sleep(15)
+              raise RuntimeError("job %s log: %s" % (jid, err))
+
+          # The candidate's own catalogs: the two changed cells, as the candidate defines them.
+          r_ = subprocess.run(["git", "-C", "pep", "rev-parse", "HEAD"], capture_output=True, text=True)
+          check(r_.stdout.strip() == CAND, "catalog checkout is %r, not the candidate" % r_.stdout.strip())
+          try:
+              cl_ = json.loads(Path("pep/configuration/containers_list.json").read_text())
+              ec_ = json.loads(Path("pep/pipeline/pep_exec_catalog.json").read_text())
+              ents_ = {e["alias"]: e for fam_ in ("rhel", "deb") for e in cl_[fam_]}
+              os_ = {p["os_token"]: p["catalog_os"] for p in ec_["platforms"]}
+              check({k: (ents_.get(k) or {}).get("name") for k in ("alma9-arm64", "ubuntu2404-amd64")}
+                    == {"alma9-arm64": "auto-alma9-arm", "ubuntu2404-amd64": "auto-ubuntu2404-amd"}
+                    and ents_["alma9-arm64"].get("enabled") is True and ents_["ubuntu2404-amd64"].get("enabled") is True,
+                    "catalog: alma9-arm64 / ubuntu2404-amd64 are not enabled physical entries")
+              check((ents_.get("rocky9-arm64") or {}).get("enabled") is False, "catalog: rocky9-arm64 is still enabled")
+              check("ubuntu2404-amd64" not in ec_.get("certification_counterparts", []), "catalog: ubuntu2404-amd64 is still a counterpart")
+              check("17" in ec_.get("supported_pg_majors", []) and "alma9" in os_.get("el-9", []) and "ubuntu2404" in os_.get("noble", []),
+                    "exec catalog: PG17 / el-9 -> alma9 / noble -> ubuntu2404 not all present")
+          except (OSError, ValueError, KeyError, TypeError) as e:
+              problems.append("catalog unreadable: %s" % e)
+          # The candidate's ACE test fetches the RPM signing key from downloads.pgedge.com, not the old host.
+          try:
+              ace_src_ = Path("pep/component-test/test_pep_ace.py").read_text()
+              check(ace_src_.count("https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub") == 1
+                    and "dnf.pgedge.com/keys" not in ace_src_, "test_pep_ace.py: RPM signing key URL is not the downloads.pgedge.com one")
+          except OSError as e:
+              problems.append("test_pep_ace.py unreadable: %s" % e)
+
+          # Run level: the one reusable-workflow ref (the candidate), this run and attempt, the caller jobs' results.
+          for job in ("cases", "ace"):
+              check((NEEDS.get(job) or {}).get("result") == "success", "needs.%s.result %r" % (job, (NEEDS.get(job) or {}).get("result")))
+          try:
+              run = json.loads(gh("repos/%s/actions/runs/%s" % (REPO, RUN_ID), 3))
+              refs = sorted((r.get("path"), r.get("sha")) for r in (run.get("referenced_workflows") or []))
+              check(refs == [("pgEdge/pgedge-pep-test/.github/workflows/pep-integration.yml@" + CAND, CAND)], "run: referenced_workflows %r" % refs)
+              check((run.get("head_sha"), str(run.get("run_attempt"))) == (E["GITHUB_SHA"], ATT),
+                    "run: head_sha/run_attempt %r" % ((run.get("head_sha"), run.get("run_attempt")),))
+              jobs, page_ = [], 1
+              while True:
+                  got_ = json.loads(gh("repos/%s/actions/runs/%s/attempts/%s/jobs?per_page=100&page=%d" % (REPO, RUN_ID, ATT, page_), 3))
+                  jobs += got_["jobs"]
+                  if len(got_["jobs"]) < 100:
+                      break
+                  page_ += 1
+              check(len(jobs) == got_.get("total_count") and len({j["id"] for j in jobs}) == len(jobs),
+                    "run: jobs listing holds %d of %r" % (len(jobs), got_.get("total_count")))
+          except (RuntimeError, ValueError, KeyError) as e:
+              problems.append("run: metadata unavailable: %s" % e)
+              jobs = []
+
+          def art(c):
+              return "pep-summary-ace-%s-%s-pg%s-%s-%s-certification-full-%s-r%s-a%s" % (
+                  c["family"], c["arch"], c["pg"], c["channel"], c["alias"], c["iid"], RUN_NO, ATT)
+
+          names = {c["iid"]: art(c) for c in CASES}
+          # Download layout: download-artifact v7.0.0 with `pattern:` -> none: nothing; ONE: flat into summaries/;
+          # several: summaries/<name>/. The downloaded set is re-derived from this run's artifact listing with the
+          # same pattern, and each case root is resolved with PEP's production collector contract at the candidate.
+          sys.path.insert(0, str(Path("pep/pipeline").resolve()))
+          import pep_result_io as RIO
+          listed = []
+          try:
+              page = 1
+              while True:
+                  got = json.loads(gh("repos/%s/actions/runs/%s/artifacts?per_page=100&page=%d" % (REPO, RUN_ID, page), 3))["artifacts"]
+                  listed += got
+                  if len(got) < 100:
+                      break
+                  page += 1
+          except (RuntimeError, ValueError, KeyError, TypeError) as e:
+              problems.append("artifacts: run listing unavailable: %s" % e)
+          matched = [a.get("name") for a in listed if fnmatch.fnmatchcase(a.get("name") or "", E["SUMMARY_PATTERN"]) and not a.get("expired")]
+          downloaded = sorted(set(matched))
+          check(len(matched) == len(downloaded), "artifacts: duplicate names %r" % sorted({n for n in matched if matched.count(n) > 1}))
+          check(downloaded == sorted(names.values()), "artifacts: %d downloaded, %d expected; missing %r; unexpected %r" % (
+              len(downloaded), len(names), sorted(set(names.values()) - set(downloaded)), sorted(set(downloaded) - set(names.values()))))
+          entries = sorted(p.name for p in ROOT.iterdir()) if ROOT.is_dir() else []
+          if len(downloaded) > 1:
+              check(entries == downloaded, "artifacts: download folder holds %r, expected one folder per downloaded artifact" % entries[:10])
+          roots = {}
+          for iid_, name_ in names.items():
+              # Like the production collector, only a DOWNLOADED artifact is resolved (a flat root never stands in for another name).
+              root_, anomaly_ = RIO._resolve_root(str(ROOT), name_, len(downloaded)) if name_ in downloaded else (None, RIO.EX_MISSING)
+              if anomaly_ is None:
+                  roots[iid_] = Path(root_)
+              else:
+                  problems.append("%s: artifact layout %s for %s" % (iid_, anomaly_, name_))
+
+          def markers(c, prereqs):
+              """Job-log lines the candidate prints on success for an ACE leg (key -> regex)."""
+              rpm = c["family"] == "rpm"
+              q = re.escape
+              m = {
+                  "repo_auth": q("[repo-auth] client certificate: complete"),
+                  "container_resolution": q("[container-resolution] platforms=%s arch=%s -> 1 container(s): %s" % (c["family"], c["arch"], c["container"])),
+                  "container_created": q("Container '%s' created and started successfully using image '%s' on platform %s" % (c["container"], c["image"], c["platform"])),
+                  "os_detected": (r"Detected OS: almalinux, Version: 9(?:\.\d+)* \(major=9\)" if rpm else q("Detected OS: ubuntu, Version: 24.04 (major=24)")),
+                  "repo_certificate": q(" Installed client certificate, pgEdge repositories enabled"),
+                  "repo_configured": q("Repository configured successfully (repo=release)"),
+                  # The release channel is never switched (no sed, no `dnf clean all` on this path).
+                  "no_channel_switch": r"\A(?![\s\S]*Repository switched to)",
+                  # 895b4e7: the PostgreSQL/Spock prerequisites in ONE transaction, never one package at a time.
+                  "prereqs_one_transaction": q("Installing %s..." % " ".join(prereqs)),
+                  "prereqs_installed": q("Successfully installed %s" % " ".join(prereqs)),
+                  "no_sequential_prereqs": r"\A(?![\s\S]*Installing %s\.\.\.)" % q(prereqs[0]),
+                  "pinned_install": q("pinned install: %s=%s sha256=%s" % (c["package"], c["token"], c["sha256"])),
+                  "server_installed": r"installed %s = (%s\.\d+-\S+)" % (q(prereqs[0]), c["pg"]),
+                  "spock_installed": r"installed %s = (5\.0\.\S+)" % q(prereqs[-1]),
+                  "package_installed": r"installed %s = (%s)\s" % (q(c["package"]), q(c["token"])),
+                  "identity": q("identity evidence (pgedge-ace): {'l2a': 'proven', 'l2b': 'not_attempted', 'l1': 'proven'}"),
+                  "bundled_files": r"All expected files present: pgedge-ace \(\d+ files, \d+ extra\)",
+                  "sbom": q("SBOM signature verified on %s (%s)" % (c["container"], "RHEL" if rpm else "Deb")),
+                  "binary_owner": q("/usr/bin/ace belongs to pgedge-ace"),
+                  "binary_version": q("ace reports version %s (expected %s)" % (c["version"], c["version"])),
+                  "guc": q("Adding parameter: output_plugin_libraries = 'pgoutput, test_decoding, spock_output'"),
+                  "nodes_running": r"n1 running on port 6431[\s\S]*n2 running on port 6432[\s\S]*n3 running on port 6433",
+                  "seeded": q("Table public.n1 seeded with 10 rows on n1"),
+                  "replicated": r"n1: \{'initial_row': 10\} \S initial replication confirmed[\s\S]*n2: \{'initial_row': 10\} \S initial replication confirmed[\s\S]*n3: \{'initial_row': 10\} \S initial replication confirmed",
+                  "divergence": r"5 n2_divergent rows inserted on n2[\s\S]*5 n3_divergent rows inserted on n3[\s\S]*100 n1_load rows inserted on n1",
+                  "table_diff": r"ace table-diff found the seeded differences: (\{[^}\n]*\})",
+                  # The mtree steps check the command's exit code only.
+                  "mtree": r"ace mtree init completed successfully[\s\S]*ace mtree build completed successfully[\s\S]*ace mtree table-diff completed successfully[\s\S]*ace mtree update completed successfully",
+                  "cleanup": q("ACE functional test cleanup complete"),
+                  "uninstalled": q("Package pgedge-ace uninstalled successfully from %s" % ("rhel" if rpm else "debian")),
+                  "result_line": q("PEP test-run result: PASS · %s · PG%s · pgedge-ace: 21 test cases: 19 passed, 0 failed, 2 skipped." % (c["alias"], c["pg"])),
+              }
+              if rpm:
+                  m["os_setup"] = q("=== AlmaLinux 9 Prerequisites ===")
+                  # The SBOM shipped in the package, verified with pgEdge's RPM key: the key download, then sq naming
+                  # that key (primary or signing subkey) and its user ID, then exactly one authenticated signature.
+                  m["sbom_key_downloaded"] = q("Downloaded pgedge-rsa.pub to ")
+                  m["sbom_signer"] = (q("SBOM signature verified on %s (RHEL)" % c["container"]) + r"[^\n]*\n[^\n]*"
+                                      + r"Authenticated signature made by (?:1D4C01A20C2A2C8748ED992D947BF4EFB212DDAC|74DA474FFF70DBB98C7F364C11D77E90A997A070) "
+                                      + q("(pgEdge RPM Packages <pkgs-rpm@pgedge.com>)") + r"[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*"
+                                      + q("1 authenticated signature."))
+                  m["sbom_one_signature"] = r"\A(?![\s\S]*authenticated signatures)(?![\s\S]*[02-9] authenticated signature)"
+              else:
+                  m["prereq_certificate"] = q("Installed the pgEdge client certificate")
+              return m
+
+          for c in CASES:
+              fam, pkg, tok, pg, digest, iid = c["family"], c["package"], c["token"], c["pg"], c["sha256"], c["iid"]
+              tag = iid + ": "
+              d = roots.get(iid) or ROOT / ".layout-unresolved" / names[iid]   # unresolved -> evidence missing, never read
+              det = details[iid] = {"artifact": names[iid], "pep": CAND, "expected_sha256": digest}
+              target = {"package_name": pkg, "family": fam, "arch": c["arch"], "pg_major": pg,
+                        "container_alias": c["alias"], "channel": c["channel"]}
+              run_token = "%s-%s" % (RUN_ID, ATT)
+              prereqs = [p.format(pg=pg) for p in PREREQS[fam]]
+
+              def load(f):
+                  return json.loads((d / f).read_text())
+              try:
+                  s, inst, obs, ide, prov, rc, cur = (load(f) for f in (
+                      "summary.json", "install-evidence.json", "observed-identity.json", "identity-evidence.json",
+                      "provenance.json", "resolved-config.json", "current-run.json"))
+              except (OSError, ValueError) as e:
+                  problems.append(tag + "evidence missing/unreadable: %s" % e)
+                  rows.append("| %s | evidence missing | | | |" % iid)
+                  continue
+              want_prov = {"caller_repo": REPO, "caller_sha": E["GITHUB_SHA"], "caller_ref": E["GITHUB_REF"],
+                           "caller_run_id": RUN_ID, "caller_run_attempt": ATT,
+                           "pep_requested_ref": CAND, "pep_resolved_sha": CAND}
+              want_counts = {"tests": len(c["tests"]), "failures": 0, "errors": 0, "skipped": len(c["skips"])}
+              check(set(s) == SUMMARY_KEYS, tag + "summary keys %r (reason/malformed_reports must be absent)" % sorted(s))
+              check(s.get("invocation_id") == iid, tag + "invocation_id %r" % s.get("invocation_id"))
+              check((s.get("execution_status"), s.get("test_verdict"), s.get("enforcement_mode")) == ("completed", "pass", "observe"),
+                    tag + "status %r, expected completed/pass/observe" % ((s.get("execution_status"), s.get("test_verdict"), s.get("enforcement_mode")),))
+              check(s.get("identity_evidence") == IDENTITY and ide == IDENTITY, tag + "identity %r / %r" % (s.get("identity_evidence"), ide))
+              check(s.get("counts") == want_counts, tag + "counts %r != %r" % (s.get("counts"), want_counts))
+              check(s.get("installed_package_sha256") == digest, tag + "installed sha256 %r != provisional pin %r" % (s.get("installed_package_sha256"), digest))
+              check(prov == want_prov and s.get("provenance") == want_prov, tag + "provenance %r / %r" % (prov, s.get("provenance")))
+              check(inst == {"run_token": run_token, "installed": True, "install_kind": "pinned", "install_token": tok,
+                             "installed_sha256": digest, "target": target, "expected_version": c["version"]},
+                    tag + "install evidence %r" % inst)
+              ob = obs.get("observed") or {}
+              check(obs.get("run_token") == run_token and obs.get("target") == target
+                    and ob.get("package_manager_version") == tok and ob.get("component_version") == tok
+                    and ob.get("binary_version") is None, tag + "observed identity %r" % obs)
+              check(rc.get("repo") == {"value": c["channel"], "source": "caller"}
+                    and rc.get("scenario") == {"value": "certification", "source": "caller"}
+                    and (rc.get("upgrade") or {}).get("value") == "false", tag + "resolved-config %r" % rc)
+              det.update(installed_sha256=s.get("installed_package_sha256"), counts=s.get("counts"), observed=ob)
+
+              reports = sorted({re.sub(r"^.*?test-logs/", "", r) for r in (cur.get("reports") or [])})
+              if not check(len(reports) == 1 and Path(reports[0]).name == c["report"], tag + "reports %r" % cur.get("reports")):
+                  rows.append("| %s | %s/%s | reports wrong | | |" % (iid, s.get("execution_status"), s.get("test_verdict")))
+                  continue
+              try:
+                  xml_root = ET.parse(d / reports[0]).getroot()
+              except (OSError, ET.ParseError) as e:
+                  problems.append(tag + "JUnit unreadable: %s" % e)
+                  continue
+              want_names, want_skips = c["tests"], c["skips"]
+              tcs = list(xml_root.iter("testcase"))
+              names_seen = [tc.get("name") or "" for tc in tcs]
+              dup = sorted({n for n in names_seen if names_seen.count(n) > 1})
+              check(names_seen == want_names, tag + "testcases differ from the frozen inventory: missing %r, unexpected %r, "
+                    "duplicated %r, same set in another order: %s" % (sorted(set(want_names) - set(names_seen)),
+                    sorted(set(names_seen) - set(want_names)), dup, sorted(names_seen) == sorted(want_names) and names_seen != want_names))
+              skipped, failed = {}, {}
+              for tc in tcs:
+                  nm = tc.get("name") or ""
+                  check(tc.get("classname") == INV["classname"], tag + "%s classname %r" % (nm, tc.get("classname")))
+                  kinds = [k for k in ("failure", "error", "skipped") if tc.find(k) is not None]
+                  if kinds == ["skipped"]:
+                      skipped[nm] = tc.find("skipped").get("message")
+                  elif kinds:
+                      el = tc.find(kinds[0])
+                      failed[nm] = "/".join(kinds) + ": " + (el.get("message") or "") + "\n" + (el.text or "")
+              check(not failed, tag + "failed or errored testcases %r" % {k: v[:300] for k, v in failed.items()})
+              check(skipped == want_skips, tag + "skips %r != %r" % (skipped, want_skips))
+              passed = [n for n in names_seen if n not in skipped and n not in failed]
+              check(passed == [n for n in want_names if n not in want_skips], tag + "passed testcases %r" % passed)
+              suites = list(xml_root.iter("testsuite"))
+              totals = {k: sum(int(ts.get(k) or 0) for ts in suites) for k in ("tests", "failures", "errors", "skipped")}
+              check(len(suites) == 1 and totals == want_counts, tag + "JUnit testsuite totals %r != %r" % (totals, want_counts))
+              det.update(passed=len(passed), skipped=skipped, failed=sorted(failed), testcases=names_seen)
+
+              # Prerequisites: PostgreSQL 17 and Spock 5 from the same channel, newest available, recorded audit-only by
+              # the ACE test. Checked here: the exact package set, the requested pin, a server minor that has the
+              # output_plugin_libraries GUC, the RPM contrib at the server's version, and a Spock 5.0 package.
+              pv = {}
+              try:
+                  pv = load("prerequisite-versions.json")
+              except (OSError, ValueError) as e:
+                  problems.append(tag + "prerequisite-versions.json: %s" % e)
+              iv = pv.get("installed_versions") or {}
+              srv = iv.get(prereqs[0]) or ""
+              mm = re.fullmatch(r"%s\.(\d+)-\S+" % pg, srv)
+              check(pv.get("channel") == c["channel"] and pv.get("pg_major") == pg and pv.get("spock_series") == "50"
+                    and pv.get("requested_package") == pkg and set(iv) == set(prereqs) | {pkg} and iv.get(pkg) == tok,
+                    tag + "prerequisites %r" % pv)
+              check(mm is not None and int(mm.group(1)) >= GUC_MIN_MINOR[pg],
+                    tag + "PostgreSQL server %r is older than %s.%d, which output_plugin_libraries needs" % (srv, pg, GUC_MIN_MINOR[pg]))
+              if fam == "rpm":
+                  check(iv.get(prereqs[1]) == srv, tag + "contrib %r != server %r" % (iv.get(prereqs[1]), srv))
+              check(re.fullmatch(r"5\.0\.\d+\S*", iv.get(prereqs[-1]) or "") is not None, tag + "Spock %r is not a 5.0 package" % iv.get(prereqs[-1]))
+              for k_, want_ in sorted(c["prereq_recorded"].items()):
+                  if iv.get(k_) != want_:
+                      notes.append(tag + "%s %s differs from the %s recorded at prep time (2026-11-05/07 release metadata)" % (k_, iv.get(k_), want_))
+              want_num = "%s%04d" % (pg, int(mm.group(1))) if mm else None
+
+              jid = [j["id"] for j in jobs if j["name"].startswith(c["title"]) and j["name"].endswith(SUFFIX)]
+              # pep-integration.yml runs arm64 on ubuntu-24.04-arm and everything else on ubuntu-24.04.
+              runner_ = "ubuntu-24.04-arm" if c["arch"] == "arm64" else "ubuntu-24.04"
+              ran_on_ = [j.get("labels") for j in jobs if j["id"] in jid]
+              check(len(jid) != 1 or ran_on_ == [[runner_]], tag + "called job ran on %r, expected the %s runner %r" % (ran_on_, c["arch"], runner_))
+              log = ""
+              if check(len(jid) == 1 and all(j["conclusion"] == "success" for j in jobs if j["id"] in jid), tag + "called job %r" % jid):
+                  try:
+                      log = job_log(jid[0])
+                  except RuntimeError as e:
+                      problems.append(tag + "job log unavailable: %s" % e)
+              seen = {}
+              for key, pat in markers(c, prereqs).items():
+                  m = re.search(pat, log)
+                  seen[key] = m.group(0).strip()[:300] if m else None
+                  check(m is not None, tag + "job log lacks %s (%r)" % (key, pat))
+                  if m and key == "server_installed":
+                      check(m.group(1) == srv, tag + "log server %s != evidence %s" % (m.group(1), srv))
+                  if m and key == "spock_installed":
+                      check(m.group(1) == iv.get(prereqs[-1]), tag + "log Spock %s != evidence %s" % (m.group(1), iv.get(prereqs[-1])))
+                  if m and key == "table_diff":
+                      try:
+                          got_diff = ast.literal_eval(m.group(1))
+                      except (ValueError, SyntaxError):
+                          got_diff = None
+                      check(got_diff == {"n1/n2": 100, "n1/n3": 100, "n2/n3": 5}, tag + "table-diff counts %r" % (got_diff,))
+              det.update(prerequisites=iv, server_version_num_expected=want_num, log_markers=seen,
+                         called_job_id=jid[0] if jid else None)
+              rows.append("| %s | %s/%s | %d passed, %d skipped, %d failed | %s | `%s` | %s |" % (
+                  iid, s.get("execution_status"), s.get("test_verdict"), len(passed), len(skipped), len(failed),
+                  ", ".join("%s %s" % (k, iv.get(k)) for k in prereqs),
+                  s.get("installed_package_sha256"), "match" if s.get("installed_package_sha256") == digest else "MISMATCH"))
+
+          verdict = "fail" if problems else "pass"
+          Path("validation-result.json").write_text(json.dumps(
+              {"candidate_pep": CAND, "run_id": RUN_ID, "run_attempt": ATT, "caller_sha": E["GITHUB_SHA"],
+               "cases_frozen": CASES, "verdict": verdict, "problems": problems, "notes": notes, "cases": details}, indent=1, sort_keys=True))
+          head = ("Both cases verified from evidence: the frozen 21-test inventory, 19 passed and only the 2 documented skips; "
+                  "installed sha256 equals the provisional pin; the RPM SBOM is authenticated by pgEdge's RPM signing key. "
+                  "Package-level integration validation only, not QA.\n")
+          with open(E["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### PEP 895b4e7 ACE two-case check: integration validation of published pgedge-ace 3.0.0-1 (release) "
+                      "on alma9-arm64 and ubuntu2404-amd64, PG17 (integration validation only; not application QA, not release-workflow validation)\n\n"
+                      "| case | status | testcases | prerequisites | installed sha256 | vs provisional pin |\n|---|---|---|---|---|---|\n"
+                      + "\n".join(rows) + "\n\n"
+                      + ("**FAILED**\n\n" + "\n".join("- " + p for p in problems) if problems else head)
+                      + ("\n\nNotes:\n" + "\n".join("- " + n for n in notes) if notes else ""))
+          print("\n".join(rows))
+          if notes:
+              print("\n".join(notes))
+          if problems:
+              print("\n".join(problems), file=sys.stderr)
+              sys.exit(1)
+          print(head)
+          PY
+      - name: Upload the assertion result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pep-validation-895b4e7-ace-check-result-r${{ github.run_number }}-a${{ github.run_attempt }}
+          path: validation-result.json
+          if-no-files-found: warn

@@ -57,6 +57,19 @@ jobs:
             { echo "::error::zstd is not on this runner image; stopping instead of installing it"; exit 1; }
           zstd --version
 
+      - name: Probe the RHEL SBOM signing-key URL without a certificate (report only)
+        # PEP's RHEL SBOM checks (test_verify_sbom) fetch this public key with plain wget inside the
+        # test container, with no client certificate. This records whether that still works.
+        # It runs before the certificate is staged and never uses it.
+        run: |
+          set -uo pipefail
+          err="$RUNNER_TEMP/key-probe.err"
+          code=$(curl -sS -o /dev/null -m 30 --proto '=https' -w '%{http_code}' \
+            https://dnf.pgedge.com/keys/pgedge-rsa.pub 2>"$err") || true
+          echo "keys/pgedge-rsa.pub without a client certificate: http=${code:-none} $(head -c 200 "$err")" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          rm -f "$err"
+
       - name: Stage the client certificate (contents never printed)
         env:
           PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}

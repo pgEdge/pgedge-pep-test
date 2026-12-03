@@ -558,7 +558,7 @@ def test_verify_sbom(container_name, container_type):
         print(f"\n--- Verifying SBOM on {container_name} (RHEL) in {sbom_dir} ---")
 
         exit_code, output = container.exec_run(
-            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://dnf.pgedge.com/keys/pgedge-rsa.pub",
+            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub",
             user="root",
         )
         assert exit_code == 0, f"Failed to download pgedge-rsa.pub: {output.decode()}"

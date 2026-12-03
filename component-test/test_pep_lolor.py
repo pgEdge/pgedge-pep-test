@@ -1395,7 +1395,7 @@ def drop_sql(loid):
     trigger, whether large object ``loid`` is in native storage and its bytes there, and the
     built-in lo_creat working without lolor.node."""
     lo = f"'{loid}'::oid"
-    native = f"EXISTS (SELECT 1 FROM pg_catalog.pg_largeobject_metadata WHERE oid = {lo})"
+    native = f"EXISTS (SELECT 1 FROM pg_catalog.pg_largeobject_metadata WHERE oid = {lo})"  # nosec B608 - loid is digits only (node_encoding_problem)
     return "\n".join([
         f"DROP EXTENSION {LOLOR_EXTENSION};",
         function_state_sql(),
@@ -1403,7 +1403,7 @@ def drop_sql(loid):
         "ON n.oid = c.relnamespace WHERE n.nspname = 'lolor' "
         "AND c.relname IN ('pg_largeobject', 'pg_largeobject_metadata', 'pg_largeobject_description');",
         "SELECT 'event_trigger=' || count(*) FROM pg_catalog.pg_event_trigger WHERE evtname = 'lo_on_drop_extension';",
-        f"SELECT 'kept_meta=' || count(*) FROM pg_catalog.pg_largeobject_metadata WHERE oid = {lo};",
+        f"SELECT 'kept_meta=' || count(*) FROM pg_catalog.pg_largeobject_metadata WHERE oid = {lo};",  # nosec B608 - loid is digits only
         f"SELECT 'kept=' || CASE WHEN {native} THEN encode(lo_get({lo}), 'hex') ELSE '' END;",
         "SET lolor.node = 0;",
         "SELECT lo_creat(-1) AS core_loid \\gset",

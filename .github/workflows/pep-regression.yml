@@ -15,6 +15,9 @@ on:
       components:
         description: "Components: 'all' or CSV (e.g. 'pgbouncer,server'). See run_pep_tf.sh --help for the full list."
         default: 'all'
+      component_version:
+        description: "Target component version to test. Empty = use the version from config<PG>.env. If set, EXACTLY ONE component must be selected above; the value overrides that component's version for this run."
+        default: ''
       repo:
         description: "Repo channel"
         type: choice
@@ -69,6 +72,7 @@ jobs:
           IN_FAM:        ${{ inputs.families }}
           IN_ARCH:       ${{ inputs.arches }}
           IN_COMPONENTS: ${{ inputs.components }}
+          IN_COMPONENT_VERSION: ${{ inputs.component_version }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, sys
@@ -119,6 +123,19 @@ jobs:
           families   = parse(os.environ.get('IN_FAM'),        ALL_FAMILIES,   'families')
           arches     = parse(os.environ.get('IN_ARCH'),       ALL_ARCHES,     'arches')
           components = parse(os.environ.get('IN_COMPONENTS'), ALL_COMPONENTS, 'components')
+
+          # A component_version override targets ONE component's version variable,
+          # so it is only meaningful for a single-component run. Reject it loudly
+          # when 'all' or a multi-component CSV is selected, rather than silently
+          # applying it to an ambiguous set.
+          component_version = (os.environ.get('IN_COMPONENT_VERSION') or '').strip()
+          if component_version and len(components) != 1:
+              sys.stderr.write(
+                  f"[plan-job] ERROR: component_version='{component_version}' requires exactly one "
+                  f"component, but {len(components)} were selected: {components}. "
+                  f"Set components to a single value, or clear component_version.\n"
+              )
+              sys.exit(2)
 
           slices = [
               {'pg': pg, 'family': fam, 'arch': arch, 'runner': RUNNER_FOR[arch]}
@@ -246,6 +263,7 @@ jobs:
         env:
           IN_COMPONENTS: ${{ needs.plan.outputs.components }}
           IN_REPO:       ${{ inputs.repo       || 'release' }}
+          IN_COMPONENT_VERSION: ${{ inputs.component_version }}
           CONTAINERS_OVERRIDE_INPUT: ${{ inputs.containers }}
           # Block any inherited env from leaking when the workflow input is empty.
           # In CI the `containers` workflow input is the single source of truth.
@@ -267,6 +285,7 @@ jobs:
             --platforms "${{ matrix.family }}"
             --arch "${{ matrix.arch }}"
             --components "$IN_COMPONENTS"
+            --component-version "$IN_COMPONENT_VERSION"
             --repo "$IN_REPO"
             --containers "$CONTAINERS_OVERRIDE_INPUT"
             --dry-run
@@ -288,6 +307,7 @@ jobs:
           PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
           IN_COMPONENTS: ${{ needs.plan.outputs.components }}
           IN_REPO:       ${{ inputs.repo       || 'release' }}
+          IN_COMPONENT_VERSION: ${{ inputs.component_version }}
           CONTAINERS_OVERRIDE_INPUT: ${{ inputs.containers }}
           # Block any inherited env from leaking when the workflow input is empty.
           # In CI the `containers` workflow input is the single source of truth.
@@ -309,6 +329,7 @@ jobs:
             --platforms "${{ matrix.family }}"
             --arch "${{ matrix.arch }}"
             --components "$IN_COMPONENTS"
+            --component-version "$IN_COMPONENT_VERSION"
             --repo "$IN_REPO"
             --containers "$CONTAINERS_OVERRIDE_INPUT"
           )
@@ -329,6 +350,7 @@ jobs:
           MATRIX_RUNNER: ${{ matrix.runner }}
           IN_EXEC_MODE:  ${{ inputs.execution_mode || 'preview' }}
           IN_COMPONENTS: ${{ needs.plan.outputs.components }}
+          IN_COMPONENT_VERSION: ${{ inputs.component_version }}
           IN_REPO:       ${{ inputs.repo           || 'release' }}
           CONTAINERS_OVERRIDE_INPUT: ${{ inputs.containers }}
           # Block any inherited env from leaking when the workflow input is empty.
@@ -356,6 +378,7 @@ jobs:
             echo "[workflow-summary] arch=$MATRIX_ARCH"
             echo "[workflow-summary] repo=$IN_REPO"
             echo "[workflow-summary] components=$IN_COMPONENTS"
+            echo "[workflow-summary] component_version=${IN_COMPONENT_VERSION:-(from config env)}"
             echo "[workflow-summary] containers=${{ inputs.containers }}"
             echo "[workflow-summary] python=$(python3 --version 2>&1)"
             echo "[workflow-summary] docker=$(docker --version 2>&1 || echo 'not available')"

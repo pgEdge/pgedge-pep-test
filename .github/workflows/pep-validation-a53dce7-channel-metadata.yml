@@ -1,29 +1,23 @@
-name: PEP channel metadata read at a53dce7 (temporary)
-# Temporary, branch-scoped, read-only job; never merged. It reads the current
-# repository INDEX metadata of the pgEdge daily, staging and release channels
-# with the repository client certificate, and prints name/version/release/arch
-# for an explicit allowlist of package names. It is the launch-time channel read
-# for test tags and the ACE check, needed because dnf.pgedge.com and
-# apt.pgedge.com now require a TLS client certificate.
+name: PEP a53dce7 ACE-cell channel check and signing-key check (temporary, read-only)
+# Temporary, branch-scoped and never merged. pgEdge/pgedge-pep-test is PUBLIC, so this run's logs and
+# step summaries are public. The workflow prints only sanitized results: yes/no checks, HTTP and curl
+# codes, and public-key fingerprints. It never prints or uploads index contents, versions read from the
+# certificate-gated repositories, the client certificate or its key, and it uploads no artifacts.
 #
-# What it fetches, and nothing else (URL shapes are checked before each request):
-#   RPM  https://dnf.pgedge.com/<channel>/<el>/RPMS/<arch>/repodata/repomd.xml
-#        and the primary metadata file that repomd.xml names (.gz/.zst/.xz/.bz2)
-#   DEB  https://apt.pgedge.com/<channel>/<dist>/dists/<dist>/Release
-#        and main/binary-<arch>/Packages(.gz|.xz) as listed in that Release
-# Layout sources: the pgedge-release 2.0-1 repository templates
-# (baseurl .../release/OS_VERSION/RPMS/OS_ARCH/, .../RPMS/noarch/;
-# URIs https://apt.pgedge.com/release/$CODENAME, Suites $CODENAME), and the
-# pgedge-dnf-repo-builder / pgedge-apt-repo-builder push actions
-# (<repo-type>/<os_version>/RPMS/<arch>, <repo-type>/<distro>/dists/<distro>).
-# Platforms are the pep_exec_catalog.json os tokens at a53dce7:
-# el-9, el-10, jammy, noble, bookworm, trixie, resolute.
+# Job "keys" uses no secrets. It fetches the two public RPM signing-key URLs WITHOUT a client
+# certificate. Each key is checked against the signer that earlier PEP runs recorded: RHEL SBOM
+# verification in recorded runs from 2026-10-27 to 2026-11-11 reported "Authenticated signature
+# made by 1D4C01A20C2A2C8748ED992D947BF4EFB212DDAC (pgEdge RPM Packages <pkgs-rpm@pgedge.com>)".
+# HTTP 200 alone does not pass.
 #
-# It never downloads a package file (.rpm/.deb), never installs anything from
-# the pgEdge repositories, never prints or uploads the certificate or key, and
-# publishes nothing. Integration validation input only: index metadata says
-# what a channel offers at read time; it is not a product test and not
-# application QA.
+# Job "ace-cells" reads ONLY the two index sets the planned ACE check would use: release channel, el9
+# aarch64 RPM and noble amd64 DEB. It uses the repository client certificate, and checks:
+# - the planned pgedge-ace pins;
+# - the PostgreSQL 17 and Spock 5 prerequisites, and whether their pgEdge dependencies resolve.
+# The pins' size and SHA-256 appear in this file only as one-way commitments (EXPECTED_*_COMMIT =
+# sha256 of "pep-ace-pin/1|<file name>|<size>|<sha256>"), so the file does not publish them.
+#
+# Never: download a package file (.rpm/.deb), install anything, publish anything.
 # Fresh run only: never re-run jobs of this run; push a new commit for a new read.
 on:
   push:
@@ -35,40 +29,92 @@ concurrency:
   group: validate-pep-a53dce7-channel-metadata
   cancel-in-progress: false
 
-env:
-  CHANNELS: "daily staging release"
-  RPM_OS_VERSIONS: "9 10"
-  RPM_ARCHES: "x86_64 aarch64 noarch"
-  DEB_DISTS: "jammy noble bookworm trixie resolute"
-  DEB_ARCHES: "amd64 arm64"
-
 jobs:
-  read:
-    name: Read channel index metadata (no package files)
+  keys:
+    name: Signing keys without a client certificate
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions: {}
     steps:
-      - name: Make sure zstd is available (daily RPM metadata is .zst)
+      - name: Fetch both key URLs and check the signer (no certificate)
+        env:
+          EXPECTED_FPR: 1D4C01A20C2A2C8748ED992D947BF4EFB212DDAC
+          EXPECTED_UID_EMAIL: pkgs-rpm@pgedge.com
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, os, subprocess, tempfile
+          E = os.environ
+          URLS = ["https://dnf.pgedge.com/keys/pgedge-rsa.pub",
+                  "https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub"]
+          WANT, EMAIL = E["EXPECTED_FPR"].upper(), E["EXPECTED_UID_EMAIL"]
+          out = ["### Signing keys fetched without a client certificate", "",
+                 "Trusted reference: signer `%s` with UID email `%s`, from RHEL SBOM verification in "
+                 "recorded PEP runs (2026-10-27 to 2026-11-11). HTTP 200 alone does not pass." % (WANT, EMAIL), "",
+                 "| URL | HTTP | curl exit | bytes | key sha256 | primary keys | expected signer | expected UID |",
+                 "|---|---|---|---|---|---|---|---|"]
+          tmp = tempfile.mkdtemp()
+          digests, passed = {}, []
+          for i, url in enumerate(URLS):
+              dest = os.path.join(tmp, "key%d" % i)
+              p = subprocess.run(["curl", "-q", "--silent", "--show-error", "--proto", "=https", "--tlsv1.2",
+                                  "--max-filesize", "1048576", "--connect-timeout", "20", "--max-time", "40",
+                                  "--output", dest, "--write-out", "%{http_code}", url],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+              code, rc = (p.stdout.strip() or "000"), p.returncode
+              row = dict(bytes="-", sha="-", prim="-", fpr="no", uid="no")
+              if rc == 0 and code == "200" and os.path.exists(dest):
+                  data = open(dest, "rb").read()
+                  row["bytes"], row["sha"] = str(len(data)), hashlib.sha256(data).hexdigest()
+                  digests[url] = row["sha"]
+                  if data.lstrip().startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"):
+                      home = tempfile.mkdtemp()
+                      s = subprocess.run(["gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys",
+                                          "--with-subkey-fingerprint", dest],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+                      fprs, uids, prim = [], [], 0
+                      for line in s.stdout.splitlines():
+                          f = line.split(":")
+                          if f[0] == "pub":
+                              prim += 1
+                          elif f[0] == "fpr" and len(f) > 9:
+                              fprs.append(f[9].upper())
+                          elif f[0] == "uid" and len(f) > 9:
+                              uids.append(f[9])
+                      row["prim"] = str(prim)
+                      row["fpr"] = "yes" if WANT in fprs else "no"
+                      row["uid"] = "yes" if any("<%s>" % EMAIL in u for u in uids) else "no"
+                      print("%s: public-key fingerprints (primary and subkeys): %s" % (url, " ".join(fprs) or "none"))
+                  else:
+                      row["prim"] = "not a public key block"
+              else:
+                  print("%s: no key (http=%s, curl exit=%s)" % (url, code, rc))
+              passed.append(row["fpr"] == "yes" and row["uid"] == "yes" and row["prim"] == "1")
+              out.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                  url, code, rc, row["bytes"], row["sha"], row["prim"], row["fpr"], row["uid"]))
+          same = len(set(digests.values())) == 1 and len(digests) == 2
+          out += ["", "- Both URLs served byte-identical keys: **%s**" % ("yes" if same else "no"),
+                  "- A URL passes only with exactly one primary key that includes the expected signer and UID."]
+          for u, ok in zip(URLS, passed):
+              out.append("- `%s`: **%s**" % (u, "pass" if ok else "fail"))
+          text = "\n".join(out) + "\n"
+          with open(E["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(text)
+          print(text)
+          raise SystemExit(0 if all(passed) else 1)
+          PY
+
+  ace-cells:
+    name: ACE cells on release, sanitized (el9 aarch64 RPM, noble amd64 DEB)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Make sure zstd is available (RPM metadata may be .zst)
         run: |
           set -euo pipefail
           # Never install it here: that would download a package archive.
           command -v zstd >/dev/null 2>&1 ||
             { echo "::error::zstd is not on this runner image; stopping instead of installing it"; exit 1; }
-          zstd --version
-
-      - name: Probe the RHEL SBOM signing-key URL without a certificate (report only)
-        # PEP's RHEL SBOM checks (test_verify_sbom) fetch this public key with plain wget inside the
-        # test container, with no client certificate. This records whether that still works.
-        # It runs before the certificate is staged and never uses it.
-        run: |
-          set -uo pipefail
-          err="$RUNNER_TEMP/key-probe.err"
-          code=$(curl -sS -o /dev/null -m 30 --proto '=https' -w '%{http_code}' \
-            https://dnf.pgedge.com/keys/pgedge-rsa.pub 2>"$err") || true
-          echo "keys/pgedge-rsa.pub without a client certificate: http=${code:-none} $(head -c 200 "$err")" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-          rm -f "$err"
 
       - name: Stage the client certificate (contents never printed)
         env:
@@ -91,97 +137,61 @@ jobs:
           printf '%s\n' "$PGEDGE_REPO_CLIENT_KEY" > "$d/client.key"
           echo "Client certificate pair staged under RUNNER_TEMP, mode 0600."
 
-      - name: Read index metadata
+      - name: Check the two ACE cells (sanitized output only)
         env:
           CERT_DIR: ${{ runner.temp }}/pgedge-repo-client
-          WORK_DIR: ${{ runner.temp }}/channel-metadata-work
-          OUT_DIR: ${{ runner.temp }}/channel-metadata-out
-          MAX_INDEX_BYTES: "419430400"
+          WORK_DIR: ${{ runner.temp }}/ace-cells-work
+          # Planned pins (ACE 3.0.0 GA, release channel). Version and file name in clear; size and
+          # SHA-256 only as sha256("pep-ace-pin/1|<file name>|<size>|<sha256>").
+          RPM_ACE_EVR: "0:3.0.0-1.el9"
+          RPM_ACE_FILE: pgedge-ace-3.0.0-1.el9.aarch64.rpm
+          EXPECTED_RPM_COMMIT: d86d5854fe8968600885d2eb07b17e23de07411631bff4074fd1a51ba5e92496
+          DEB_ACE_VERSION: "3.0.0-1.noble"
+          DEB_ACE_FILE: pgedge-ace_3.0.0-1.noble_amd64.deb
+          EXPECTED_DEB_COMMIT: 2d49f4b9504c21e3a7a1fbe7d57ac307c3825f0f1e5c5046a450ea86db7d966f
+          # Prerequisites PEP installs for ACE at a53dce7, and the pairing proven in pgEdge/ace run
+          # 42418452985 (release channel, PG17): server 17.11-1, Spock 5.0.13-1.
+          PG_FLOOR: "17.11"
+          RPM_PG_BASELINE: "0:17.11-1.el9"
+          RPM_SPOCK_BASELINE: "0:5.0.13-1.el9"
+          DEB_PG_BASELINE: "17.11-1.noble"
+          DEB_SPOCK_BASELINE: "5.0.13-1.noble"
         run: |
           python3 -I - <<'PY'
-          import bz2, functools, gzip, hashlib, io, json, lzma, os, re, subprocess, time
+          import gzip, hashlib, io, lzma, os, re, subprocess, sys
           import xml.etree.ElementTree as ET
 
           E = os.environ
           CERT = os.path.join(E["CERT_DIR"], "client.crt")
           KEY = os.path.join(E["CERT_DIR"], "client.key")
-          WORK, OUT = E["WORK_DIR"], E["OUT_DIR"]
-          MAX_BYTES = int(E["MAX_INDEX_BYTES"])
-
-          def tokens(name):
-              vals = E[name].split()
-              for v in vals:
-                  if not re.fullmatch(r"[a-z0-9_]+", v):
-                      raise SystemExit("bad token in %s: %r" % (name, v))
-              return vals
-
-          CHANNELS, RPM_OS, RPM_ARCHES = tokens("CHANNELS"), tokens("RPM_OS_VERSIONS"), tokens("RPM_ARCHES")
-          DEB_DISTS, DEB_ARCHES = tokens("DEB_DISTS"), tokens("DEB_ARCHES")
-          alt = lambda vals: "(?:%s)" % "|".join(re.escape(v) for v in vals)
-
-          # The only URL shapes this job may request: index metadata, never a package file.
-          SAFE_URL = re.compile(
-              r"https://dnf\.pgedge\.com/%s/%s/RPMS/%s/repodata/"
-              r"(?:repomd\.xml|[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz|\.bz2)?)"
-              r"|https://apt\.pgedge\.com/%s/(?P<d>%s)/dists/(?P=d)/"
-              r"(?:Release|main/binary-%s/Packages(?:\.gz|\.xz)?)"
-              % (alt(CHANNELS), alt(RPM_OS), alt(RPM_ARCHES), alt(CHANNELS), alt(DEB_DISTS), alt(DEB_ARCHES)))
-
-          # Explicit allowlist of package names (PEP capture policy and config at a53dce7).
-          RPM_NAMES = re.compile(
-              r"pgedge-ace|pgedge-radar"
-              r"|pgedge-spock(?:50|60)_(?:16|17|18)"
-              r"|pgedge-(?:lolor|snowflake|safesession)_(?:16|17|18)"
-              r"|pgedge-postgresql(?:16|17|18)-(?:server|contrib)")
-          DEB_NAMES = re.compile(
-              r"pgedge-ace|pgedge-radar"
-              r"|pgedge-postgresql-(?:16|17|18)(?:-(?:spock50|spock60|lolor|snowflake|safesession))?")
-
-          KEEP_HEADERS = ("date", "last-modified", "age", "x-cache", "etag")
+          WORK = E["WORK_DIR"]
           os.makedirs(WORK, exist_ok=True)
-          os.makedirs(OUT, exist_ok=True)
-          now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+          RPM_BASE = "https://dnf.pgedge.com/release/9/RPMS/aarch64/"
+          DEB_BASE = "https://apt.pgedge.com/release/noble/dists/noble/"
+          # The only URLs this job may request: these two index sets, never a package file.
+          SAFE_URL = re.compile(
+              re.escape(RPM_BASE) + r"repodata/(?:repomd\.xml|[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?)"
+              r"|" + re.escape(DEB_BASE) + r"(?:Release|main/binary-amd64/Packages(?:\.gz|\.xz)?)")
           counter = [0]
 
           def fetch(url):
-              """curl with the client certificate; returns (info, path or None)."""
-              if not SAFE_URL.fullmatch(url) or re.search(r"\.(?:rpm|deb|udeb|ddeb)$", url):
-                  raise SystemExit("refusing a URL that is not index metadata: " + url)
+              """curl with the client certificate. Returns (path or None, short status). Prints nothing."""
+              if not SAFE_URL.fullmatch(url):
+                  raise SystemExit("refusing a URL outside the two ACE index sets")
               counter[0] += 1
-              dest = os.path.join(WORK, "f%03d" % counter[0])
-              hdr = dest + ".hdr"
-              cmd = ["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
-                     "--tlsv1.2", "--cert", CERT, "--key", KEY,
-                     "--max-filesize", str(MAX_BYTES), "--connect-timeout", "30", "--max-time", "300",
-                     "--retry", "2", "--retry-delay", "5", "--user-agent", "pep-channel-metadata-read",
-                     "--dump-header", hdr, "--output", dest, "--write-out", "%{http_code} %{size_download}",
-                     url]
-              started = now()
-              try:
-                  p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     universal_newlines=True, timeout=900)
-                  rc, wo, err = p.returncode, p.stdout.split(), p.stderr.strip().splitlines()
-              except subprocess.TimeoutExpired:
-                  rc, wo, err = "timeout", [], ["timed out"]
-              headers = {}
-              if os.path.exists(hdr):
-                  with open(hdr, encoding="latin-1") as fh:
-                      blocks = [b for b in fh.read().replace("\r", "").split("\n\n") if b.strip()]
-                  for line in (blocks[-1].splitlines()[1:] if blocks else []):
-                      k, sep, v = line.partition(":")
-                      if sep and k.strip().lower() in KEEP_HEADERS:
-                          headers[k.strip().lower()] = v.strip()[:120]
-                  os.remove(hdr)
-              info = {"url": url, "requested_at": started, "curl_exit": rc,
-                      "http_status": wo[0] if wo else "", "bytes": int(wo[1]) if len(wo) > 1 else 0,
-                      "headers": headers, "error": err[-1][:200] if (rc != 0 and err) else ""}
-              ok = rc == 0 and info["http_status"] == "200" and os.path.exists(dest)
-              if not ok:
-                  info["failed"] = "fetch failed: http=%s curl=%s %s" % (info["http_status"], rc, info["error"])
-              return info, (dest if ok else None)
+              dest = os.path.join(WORK, "f%02d" % counter[0])
+              p = subprocess.run(["curl", "-q", "--silent", "--fail", "--proto", "=https", "--tlsv1.2",
+                                  "--cert", CERT, "--key", KEY, "--max-filesize", "419430400",
+                                  "--connect-timeout", "30", "--max-time", "300", "--retry", "2",
+                                  "--retry-delay", "5", "--output", dest, "--write-out", "%{http_code}", url],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+              code = p.stdout.strip() or "000"
+              if p.returncode == 0 and code == "200" and os.path.exists(dest):
+                  return dest, "read"
+              return None, "fetch failed (http %s, curl exit %s)" % (code, p.returncode)
 
-          def file_digest(path, kind):
-              h = hashlib.new({"sha": "sha1"}.get(kind, kind))
+          def digest(path, kind="sha256"):
+              h = hashlib.new(kind)
               with open(path, "rb") as fh:
                   for chunk in iter(lambda: fh.read(1 << 20), b""):
                       h.update(chunk)
@@ -189,19 +199,16 @@ jobs:
 
           def decompress(name, path):
               if name.endswith(".zst"):
-                  return subprocess.run(["zstd", "-dc", "--", path], stdout=subprocess.PIPE, check=True).stdout
-              with open(path, "rb") as fh:
-                  data = fh.read()
+                  return subprocess.run(["zstd", "-dc", "--", path], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, check=True).stdout
+              data = open(path, "rb").read()
               if name.endswith(".gz"):
                   return gzip.decompress(data)
               if name.endswith(".xz"):
                   return lzma.decompress(data)
-              if name.endswith(".bz2"):
-                  return bz2.decompress(data)
               return data
 
-          # Version ordering: rpmvercmp and dpkg verrevcmp (same as the records tool vercmp.py),
-          # with the RPM epoch compared first.
+          # Version ordering: rpmvercmp and dpkg verrevcmp.
           def seg(s):
               return re.findall(r"[0-9]+|[a-zA-Z]+|~", s)
 
@@ -225,11 +232,15 @@ jobs:
               r = -1 if longer[min(len(sa), len(sb))] == "~" else 1
               return r if len(sa) > len(sb) else -r
 
-          def rpm_evr_cmp(a, b):
-              ea, eb = int(a[0] or 0), int(b[0] or 0)
-              if ea != eb:
-                  return (ea > eb) - (ea < eb)
-              return rpmvercmp(a[1], b[1]) or rpmvercmp(a[2], b[2])
+          def evr(s):
+              e, _, rest = s.partition(":") if ":" in s else ("0", "", s)
+              v, _, r = rest.rpartition("-") if "-" in rest else (rest, "", "")
+              return (int(e or 0), v, r)
+
+          def rpm_cmp(a, b):
+              if a[0] != b[0]:
+                  return (a[0] > b[0]) - (a[0] < b[0])
+              return rpmvercmp(a[1], b[1]) or (rpmvercmp(a[2], b[2]) if a[2] and b[2] else 0)
 
           def _order(c):
               if c == "~":
@@ -268,233 +279,259 @@ jobs:
                       return diff
               return 0
 
-          def deb_split(v):
-              e, _, rest = v.partition(":") if ":" in v else ("0", "", v)
-              up, _, rev = rest.rpartition("-") if "-" in rest else (rest, "", "")
-              return int(e or 0), up, rev
-
-          def debcmp(a, b):
-              ea, ua, ra = deb_split(a)
-              eb, ub, rb = deb_split(b)
+          def deb_cmp(a, b):
+              ea, ua, ra = evr(a)
+              eb, ub, rb = evr(b)
               if ea != eb:
                   return ea - eb
               return verrevcmp(ua, ub) or verrevcmp(ra, rb)
 
-          indexes, rows = [], []
-          RNS = "{http://linux.duke.edu/metadata/repo}"
-          CNS = "{http://linux.duke.edu/metadata/common}"
+          def commit(fname, size, sha):
+              return hashlib.sha256(("pep-ace-pin/1|%s|%s|%s" % (fname, size, sha)).encode()).hexdigest()
 
-          def guarded(st, fn, *args):
-              """A parse or decompression problem marks this index unread; the other reads go on."""
-              try:
-                  fn(st, *args)
-              except Exception as e:
-                  st["status"] = "error: %s: %s" % (type(e).__name__, str(e)[:160])
+          yn = lambda b: "yes" if b else "no"
+          rows, problems = [], []
 
-          def read_rpm(ch, osv, arch):
-              st = {"channel": ch, "family": "rpm", "target": "el" + osv, "index_arch": arch, "status": "unread"}
-              indexes.append(st)
-              guarded(st, _read_rpm, ch, osv, arch)
+          def check(label, rpm_val, deb_val, must=True):
+              rows.append((label, rpm_val, deb_val))
+              for fam, v in (("RPM", rpm_val), ("DEB", deb_val)):
+                  if must and v not in ("yes", "n/a"):
+                      problems.append("%s: %s" % (fam, label))
 
-          def _read_rpm(st, ch, osv, arch):
-              base = "https://dnf.pgedge.com/%s/%s/RPMS/%s/" % (ch, osv, arch)
-              info, path = fetch(base + "repodata/repomd.xml")
-              st["repomd"] = info
+          # ---- RPM: release el9 aarch64 ----
+          RNS, CNS, PNS = ("{http://linux.duke.edu/metadata/repo}", "{http://linux.duke.edu/metadata/common}",
+                           "{http://linux.duke.edu/metadata/rpm}")
+          rpm = {"status": "unread", "pkgs": {}, "names": set(), "provides": {}}
+          WANT_RPM = {"pgedge-ace", "pgedge-postgresql17-server", "pgedge-postgresql17-contrib", "pgedge-spock50_17"}
+
+          def read_rpm():
+              path, st = fetch(RPM_BASE + "repodata/repomd.xml")
               if not path:
-                  st["status"] = info["failed"]
+                  rpm["status"] = "repomd.xml " + st
                   return
               root = ET.parse(path).getroot()
-              st["repomd_revision"] = (root.findtext(RNS + "revision") or "").strip()
               prim = [d for d in root.findall(RNS + "data") if d.get("type") == "primary"]
               if len(prim) != 1:
-                  st["status"] = "no single primary entry in repomd.xml"
+                  rpm["status"] = "repomd.xml has no single primary entry"
                   return
               href = prim[0].find(RNS + "location").get("href", "")
               csum = prim[0].find(RNS + "checksum")
-              st["primary_timestamp"] = (prim[0].findtext(RNS + "timestamp") or "").strip()
-              if not re.fullmatch(r"repodata/[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz|\.bz2)?", href):
-                  st["status"] = "unexpected primary location %r" % href[:80]
+              if not re.fullmatch(r"repodata/[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?", href):
+                  rpm["status"] = "unexpected primary location"
                   return
-              info, ppath = fetch(base + href)
-              st["primary"] = info
+              ppath, st = fetch(RPM_BASE + href)
               if not ppath:
-                  st["status"] = info["failed"]
+                  rpm["status"] = "primary " + st
                   return
               want = (csum.text or "").strip() if csum is not None else ""
-              got = file_digest(ppath, csum.get("type", "sha256")) if want else ""
-              if not want or got != want:
-                  st["status"] = "primary checksum does not match repomd.xml"
+              if not want or digest(ppath, csum.get("type", "sha256")) != want:
+                  rpm["status"] = "primary checksum does not match repomd.xml"
                   return
-              n = 0
               for _, el in ET.iterparse(io.BytesIO(decompress(href, ppath)), events=("end",)):
                   if el.tag != CNS + "package":
                       continue
-                  name = el.findtext(CNS + "name") or ""
-                  if RPM_NAMES.fullmatch(name):
-                      v = el.find(CNS + "version")
-                      ep, ver, rel = v.get("epoch") or "0", v.get("ver") or "", v.get("rel") or ""
-                      rows.append({"channel": ch, "family": "rpm", "target": "el" + osv, "index_arch": arch,
-                                   "name": name, "epoch": ep, "version": ver, "release": rel,
-                                   "full_version": ("" if ep == "0" else ep + ":") + ver + "-" + rel,
-                                   "arch": el.findtext(CNS + "arch") or ""})
-                  n += 1
+                  name, arch = el.findtext(CNS + "name") or "", el.findtext(CNS + "arch") or ""
+                  v = el.find(CNS + "version")
+                  pe = (int(v.get("epoch") or 0), v.get("ver") or "", v.get("rel") or "")
+                  rpm["names"].add(name)
+                  fmt = el.find(CNS + "format")
+                  for ent in (fmt.findall(PNS + "provides/" + PNS + "entry") if fmt is not None else []):
+                      pv = (int(ent.get("epoch") or 0), ent.get("ver") or "", ent.get("rel") or "") if ent.get("ver") else pe
+                      rpm["provides"].setdefault(ent.get("name"), []).append(pv)
+                  if name in WANT_RPM and arch in ("aarch64", "noarch"):
+                      reqs = [(r.get("name"), r.get("flags"), (int(r.get("epoch") or 0), r.get("ver") or "", r.get("rel") or ""))
+                              for r in (fmt.findall(PNS + "requires/" + PNS + "entry") if fmt is not None else [])]
+                      cs = el.find(CNS + "checksum")
+                      size = el.find(CNS + "size")
+                      rpm["pkgs"].setdefault(name, []).append({
+                          "evr": pe, "file": os.path.basename(el.find(CNS + "location").get("href", "")),
+                          "sha": (cs.text or "").strip() if cs is not None and cs.get("type") == "sha256" else "",
+                          "size": size.get("package") if size is not None else "", "requires": reqs})
                   el.clear()
-              st["packages_in_index"] = n
-              st["status"] = "read"
+              rpm["status"] = "read"
 
-          def read_deb(ch, dist):
-              base = "https://apt.pgedge.com/%s/%s/dists/%s/" % (ch, dist, dist)
-              rel_info, rpath = fetch(base + "Release")
-              listed, fields = {}, {}
-              problem = "Release " + rel_info["failed"] if not rpath else "unread"
-              if rpath:
-                  try:
-                      section = None
-                      with open(rpath, encoding="utf-8", errors="replace") as fh:
-                          for ln in fh:
-                              ln = ln.rstrip("\n")
-                              if ln.startswith(" "):
-                                  parts = ln.split()
-                                  if section == "SHA256" and len(parts) == 3:
-                                      listed[parts[2]] = (parts[0], int(parts[1]))
-                                  continue
-                              k, _, v = ln.partition(":")
-                              section = k
-                              if k in ("Date", "Valid-Until", "Codename", "Suite"):
-                                  fields[k] = v.strip()
-                  except Exception as e:
-                      problem, rpath = "error: Release: %s: %s" % (type(e).__name__, str(e)[:160]), None
-              for arch in DEB_ARCHES:
-                  st = {"channel": ch, "family": "deb", "target": dist, "index_arch": arch, "status": problem,
-                        "release": rel_info, "release_fields": fields}
-                  indexes.append(st)
-                  if rpath:
-                      guarded(st, _read_deb_arch, ch, dist, arch, base, listed, fields)
+          # ---- DEB: release noble amd64 ----
+          deb = {"status": "unread", "pkgs": {}, "names": set(), "provides": {}}
+          WANT_DEB = {"pgedge-ace", "pgedge-postgresql-17", "pgedge-postgresql-17-spock50"}
 
-          def _read_deb_arch(st, ch, dist, arch, base, listed, fields):
-              if fields.get("Codename") != dist:
-                  st["status"] = "Release Codename %r is not %s" % (fields.get("Codename"), dist)
+          def read_deb():
+              rpath, st = fetch(DEB_BASE + "Release")
+              if not rpath:
+                  deb["status"] = "Release " + st
                   return
-              stem = "main/binary-%s/Packages" % arch
-              pick = [stem + ext for ext in (".gz", ".xz", "") if (stem + ext) in listed]
-              if not pick:
-                  st["status"] = "Release lists no %s index" % stem
-                  return
-              info, ppath = fetch(base + pick[0])
-              st["packages_file"] = info
-              if not ppath:
-                  st["status"] = info["failed"]
-                  return
-              want_sha, want_size = listed[pick[0]]
-              if file_digest(ppath, "sha256") != want_sha or os.path.getsize(ppath) != want_size:
-                  st["status"] = "%s does not match its Release entry" % pick[0]
-                  return
-              n = 0
-              for stanza in decompress(pick[0], ppath).decode("utf-8", "replace").split("\n\n"):
-                  f = dict(re.findall(r"^(Package|Version|Architecture): *(\S+)$", stanza, re.M))
-                  if not f.get("Package"):
+              listed, section, codename = {}, None, ""
+              for ln in open(rpath, encoding="utf-8", errors="replace"):
+                  ln = ln.rstrip("\n")
+                  if ln.startswith(" "):
+                      parts = ln.split()
+                      if section == "SHA256" and len(parts) == 3:
+                          listed[parts[2]] = (parts[0], int(parts[1]))
                       continue
-                  n += 1
-                  if DEB_NAMES.fullmatch(f["Package"]):
-                      e, up, rev = deb_split(f.get("Version", ""))
-                      rows.append({"channel": ch, "family": "deb", "target": dist, "index_arch": arch,
-                                   "name": f["Package"], "epoch": str(e), "version": up, "release": rev,
-                                   "full_version": f.get("Version", ""), "arch": f.get("Architecture", "")})
-              st["packages_in_index"] = n
-              st["status"] = "read"
+                  k, _, v = ln.partition(":")
+                  section = k.strip()
+                  if section == "Codename":
+                      codename = v.strip()
+              if codename != "noble":
+                  deb["status"] = "Release Codename is not noble"
+                  return
+              choice = [n for n in ("main/binary-amd64/Packages.gz", "main/binary-amd64/Packages.xz",
+                                    "main/binary-amd64/Packages") if n in listed]
+              if not choice:
+                  deb["status"] = "Release lists no main/binary-amd64 Packages"
+                  return
+              name = choice[0]
+              ppath, st = fetch(DEB_BASE + name)
+              if not ppath:
+                  deb["status"] = "Packages " + st
+                  return
+              if (digest(ppath), os.path.getsize(ppath)) != listed[name]:
+                  deb["status"] = "Packages sha256/size does not match Release"
+                  return
+              text = decompress(name, ppath).decode("utf-8", "replace")
+              for stanza in text.split("\n\n"):
+                  f, last = {}, None
+                  for ln in stanza.splitlines():
+                      if ln.startswith((" ", "\t")) and last:
+                          f[last] += "\n" + ln
+                          continue
+                      k, _, v = ln.partition(":")
+                      last = k.strip()
+                      f[last] = v.strip()
+                  n = f.get("Package")
+                  if not n:
+                      continue
+                  deb["names"].add(n)
+                  for pv in (f.get("Provides") or "").split(","):
+                      m = re.match(r"\s*([^\s(]+)\s*(?:\(\s*=\s*([^)\s]+)\s*\))?", pv)
+                      if m and m.group(1):
+                          deb["provides"].setdefault(m.group(1), []).append(m.group(2) or f.get("Version", ""))
+                  deb["provides"].setdefault(n, []).append(f.get("Version", ""))
+                  if n in WANT_DEB:
+                      deb["pkgs"].setdefault(n, []).append({
+                          "ver": f.get("Version", ""), "file": os.path.basename(f.get("Filename", "")),
+                          "size": f.get("Size", ""), "sha": f.get("SHA256", ""), "depends": f.get("Depends", "")})
+              deb["status"] = "read"
 
-          started = now()
-          for ch in CHANNELS:
-              for osv in RPM_OS:
-                  for arch in RPM_ARCHES:
-                      read_rpm(ch, osv, arch)
-              for dist in DEB_DISTS:
-                  read_deb(ch, dist)
-          finished = now()
+          for fam, fn, st in (("RPM", read_rpm, rpm), ("DEB", read_deb, deb)):
+              try:
+                  fn()
+              except Exception as e:  # never print exception text: it could quote index content
+                  st["status"] = "error (%s)" % type(e).__name__
 
-          def row_cmp(a, b):
-              if a["family"] == "rpm":
-                  return rpm_evr_cmp((a["epoch"], a["version"], a["release"]), (b["epoch"], b["version"], b["release"]))
-              return debcmp(a["full_version"], b["full_version"])
-          groups = {}
-          for r in rows:
-              groups.setdefault((r["channel"], r["family"], r["target"], r["index_arch"], r["name"]), []).append(r)
-          ordered, newest = [], []
-          for k in sorted(groups):
-              g = sorted(groups[k], key=functools.cmp_to_key(row_cmp))
-              ordered.extend(g)
-              newest.append(g[-1])
+          def rpm_newest(name):
+              c = rpm["pkgs"].get(name, [])
+              best = None
+              for p in c:
+                  if best is None or rpm_cmp(p["evr"], best["evr"]) > 0:
+                      best = p
+              return best
 
-          def line(r):
-              ver = r["version"] if r["epoch"] in ("", "0") else "%s:%s" % (r["epoch"], r["version"])
-              return "%-8s %-3s %-9s %-7s %-44s %-24s %-22s %s" % (
-                  r["channel"], r["family"], r["target"], r["index_arch"], r["name"], ver, r["release"], r["arch"])
+          def deb_newest(name):
+              best = None
+              for p in deb["pkgs"].get(name, []):
+                  if best is None or deb_cmp(p["ver"], best["ver"]) > 0:
+                      best = p
+              return best
 
-          head = "%-8s %-3s %-9s %-7s %-44s %-24s %-22s %s" % (
-              "channel", "fam", "target", "idxarch", "name", "version", "release", "arch")
-          unread = [s for s in indexes if s["status"] != "read"]
-          meta = {"schema": "pep-channel-metadata-read/1", "read_started_at": started, "read_finished_at": finished,
-                  "run_id": E.get("GITHUB_RUN_ID", ""), "run_attempt": E.get("GITHUB_RUN_ATTEMPT", ""),
-                  "commit": E.get("GITHUB_SHA", ""),
-                  "allowlist": {"rpm": RPM_NAMES.pattern, "deb": DEB_NAMES.pattern},
-                  "indexes_total": len(indexes), "indexes_unread": len(unread)}
-          with open(os.path.join(OUT, "versions.json"), "w") as fh:
-              json.dump({"meta": meta, "indexes": indexes, "packages": ordered, "newest": newest}, fh, indent=1, sort_keys=True)
-          with open(os.path.join(OUT, "versions.txt"), "w") as fh:
-              fh.write("# read %s .. %s, run %s attempt %s; every version in the index, oldest first\n"
-                       % (started, finished, meta["run_id"], meta["run_attempt"]))
-              fh.write(head + "\n" + "".join(line(r) + "\n" for r in ordered))
-          with open(os.path.join(OUT, "newest.txt"), "w") as fh:
-              fh.write("# read %s .. %s; highest version per channel/target/index arch/name\n" % (started, finished))
-              fh.write(head + "\n" + "".join(line(r) + "\n" for r in newest))
+          def rpm_req_ok(req):
+              name, flags, want = req
+              if not name.startswith("pgedge-"):
+                  return True
+              have = rpm["provides"].get(name, [])
+              if not flags:
+                  return bool(have) or name in rpm["names"]
+              ops = {"EQ": lambda c: c == 0, "GE": lambda c: c >= 0, "GT": lambda c: c > 0,
+                     "LE": lambda c: c <= 0, "LT": lambda c: c < 0}
+              return any(ops.get(flags, lambda c: False)(rpm_cmp(h, want)) for h in have)
 
-          # Nothing the job writes for upload may carry PEM material.
-          for name in os.listdir(OUT):
-              with open(os.path.join(OUT, name), encoding="utf-8", errors="replace") as fh:
-                  if "-----BEGIN" in fh.read():
-                      for n2 in os.listdir(OUT):
-                          os.remove(os.path.join(OUT, n2))
-                      raise SystemExit("PEM material found in the output; output removed")
+          def deb_dep_ok(alt):
+              m = re.match(r"\s*([^\s(:]+)(?::\w+)?\s*(?:\(\s*(<<|<=|=|>=|>>)\s*([^)\s]+)\s*\))?", alt)
+              if not m:
+                  return False
+              name, op, ver = m.groups()
+              if not name.startswith("pgedge-"):
+                  return True
+              have = deb["provides"].get(name, [])
+              if not op:
+                  return bool(have)
+              ops = {"<<": lambda c: c < 0, "<=": lambda c: c <= 0, "=": lambda c: c == 0,
+                     ">=": lambda c: c >= 0, ">>": lambda c: c > 0}
+              return any(h and ops[op](deb_cmp(h, ver)) for h in have)
 
-          print("Index reads (%d, %d not read):" % (len(indexes), len(unread)))
-          for s in indexes:
-              first = s.get("repomd") or s.get("release") or {}
-              print("  %-8s %-3s %-9s %-7s %-10s http=%s curl=%s %s" % (
-                  s["channel"], s["family"], s["target"], s["index_arch"],
-                  "read" if s["status"] == "read" else "NOT READ", first.get("http_status", ""),
-                  first.get("curl_exit", ""), "" if s["status"] == "read" else s["status"]))
-          print()
-          print(open(os.path.join(OUT, "newest.txt")).read())
-          print(open(os.path.join(OUT, "versions.txt")).read())
+          def unresolved_rpm(pkg):
+              return sorted({r[0] for r in (pkg or {}).get("requires", []) if not rpm_req_ok(r)})
 
-          summary = E.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a") as fh:
-                  fh.write("### Channel index metadata read (%s .. %s)\n\n" % (started, finished))
-                  fh.write("%d indexes, %d not read; %d allowlisted package versions. "
-                           "Index metadata only; no package file was downloaded.\n\n" % (len(indexes), len(unread), len(ordered)))
-                  fh.write("| channel | family | target | index arch | status | revision / Date | x-cache | age |\n|---|---|---|---|---|---|---|---|\n")
-                  for s in indexes:
-                      first = s.get("repomd") or s.get("release") or {}
-                      when = s.get("repomd_revision") or s.get("release_fields", {}).get("Date", "")
-                      fh.write("| %s | %s | %s | %s | %s | %s | %s | %s |\n" % (
-                          s["channel"], s["family"], s["target"], s["index_arch"], s["status"], when,
-                          first.get("headers", {}).get("x-cache", ""), first.get("headers", {}).get("age", "")))
-          if unread:
-              raise SystemExit("%d of %d indexes were not read; see the list above" % (len(unread), len(indexes)))
+          def unresolved_deb(pkg):
+              bad = []
+              for group in ((pkg or {}).get("depends") or "").split(","):
+                  if group.strip() and not any(deb_dep_ok(a) for a in group.split("|")):
+                      bad.append(re.split(r"[\s(]", group.strip())[0])
+              return sorted(set(bad))
+
+          r_ok, d_ok = rpm["status"] == "read", deb["status"] == "read"
+          check("index read and its checksum verified", yn(r_ok), yn(d_ok))
+
+          # ACE pins
+          r_ace = [p for p in rpm["pkgs"].get("pgedge-ace", []) if p["evr"] == evr(E["RPM_ACE_EVR"])]
+          d_ace = [p for p in deb["pkgs"].get("pgedge-ace", []) if p["ver"] == E["DEB_ACE_VERSION"]]
+          r_pin, d_pin = (r_ace[0] if len(r_ace) == 1 else None), (d_ace[0] if len(d_ace) == 1 else None)
+          check("pgedge-ace pinned version listed (exactly once)", yn(r_pin), yn(d_pin))
+          check("pgedge-ace pinned file name", yn(r_pin and r_pin["file"] == E["RPM_ACE_FILE"]),
+                yn(d_pin and d_pin["file"] == E["DEB_ACE_FILE"]))
+          check("pgedge-ace pinned size and SHA-256 (commitment)",
+                yn(r_pin and commit(r_pin["file"], r_pin["size"], r_pin["sha"]) == E["EXPECTED_RPM_COMMIT"]),
+                yn(d_pin and commit(d_pin["file"], d_pin["size"], d_pin["sha"]) == E["EXPECTED_DEB_COMMIT"]))
+          r_newer = any(rpm_cmp(p["evr"], evr(E["RPM_ACE_EVR"])) > 0 for p in rpm["pkgs"].get("pgedge-ace", []))
+          d_newer = any(deb_cmp(p["ver"], E["DEB_ACE_VERSION"]) > 0 for p in deb["pkgs"].get("pgedge-ace", []))
+          check("no pgedge-ace newer than the pin in this index", yn(r_ok and not r_newer), yn(d_ok and not d_newer))
+
+          # Prerequisites
+          rs, rc_, rsp = (rpm_newest("pgedge-postgresql17-server"), rpm_newest("pgedge-postgresql17-contrib"),
+                          rpm_newest("pgedge-spock50_17"))
+          ds, dsp = deb_newest("pgedge-postgresql-17"), deb_newest("pgedge-postgresql-17-spock50")
+          floor = E["PG_FLOOR"]
+          check("PostgreSQL 17 server listed, newest at or above %s" % floor,
+                yn(rs and rpmvercmp(rs["evr"][1], floor) >= 0), yn(ds and verrevcmp(evr(ds["ver"])[1], floor) >= 0))
+          check("contrib listed at the same version as the newest server",
+                yn(rs and rc_ and rpm_cmp(rs["evr"], rc_["evr"]) == 0), "n/a")
+          check("Spock listed, newest is 5.0.x",
+                yn(rsp and rsp["evr"][1].startswith("5.0.")), yn(dsp and evr(dsp["ver"])[1].startswith("5.0.")))
+          check("pgEdge dependencies of the newest server, contrib and Spock resolve in this index",
+                yn(r_ok and rs and rc_ and rsp and not (unresolved_rpm(rs) + unresolved_rpm(rc_) + unresolved_rpm(rsp))),
+                yn(d_ok and ds and dsp and not (unresolved_deb(ds) + unresolved_deb(dsp))))
+          # Pairing evidence (informational: a "no" means the pairing differs from the proven run)
+          r_base = bool(rs and rsp and rpm_cmp(rs["evr"], evr(E["RPM_PG_BASELINE"])) == 0
+                        and rpm_cmp(rsp["evr"], evr(E["RPM_SPOCK_BASELINE"])) == 0)
+          d_base = bool(ds and dsp and deb_cmp(ds["ver"], E["DEB_PG_BASELINE"]) == 0
+                        and deb_cmp(dsp["ver"], E["DEB_SPOCK_BASELINE"]) == 0)
+          check("newest server and Spock equal the pairing proven in ace run 42418452985", yn(r_base), yn(d_base),
+                must=False)
+          r_srv_newer = bool(rs and rpm_cmp(rs["evr"], evr(E["RPM_PG_BASELINE"])) > 0)
+          d_srv_newer = bool(ds and deb_cmp(ds["ver"], E["DEB_PG_BASELINE"]) > 0)
+          r_sp_newer = bool(rsp and rpm_cmp(rsp["evr"], evr(E["RPM_SPOCK_BASELINE"])) > 0)
+          d_sp_newer = bool(dsp and deb_cmp(dsp["ver"], E["DEB_SPOCK_BASELINE"]) > 0)
+          check("newest server is newer than that proven run", yn(r_srv_newer), yn(d_srv_newer), must=False)
+          check("newest Spock is newer than that proven run", yn(r_sp_newer), yn(d_sp_newer), must=False)
+
+          unres = sorted(set(unresolved_rpm(rs) + unresolved_rpm(rc_) + unresolved_rpm(rsp)
+                             + unresolved_deb(ds) + unresolved_deb(dsp)))
+          out = ["### ACE cells on the release channel (sanitized)", "",
+                 "Index status: RPM el9 aarch64 = %s; DEB noble amd64 = %s." % (rpm["status"], deb["status"]), "",
+                 "| Check | RPM el9 aarch64 | DEB noble amd64 |", "|---|---|---|"]
+          out += ["| %s | %s | %s |" % r for r in rows]
+          if unres:
+              out += ["", "Unresolved pgEdge dependency names: " + ", ".join("`%s`" % n for n in unres)]
+          out += ["", "Required checks: **%s**" % ("all pass" if not problems else "%d fail" % len(problems)),
+                  "Rows after the dependency row are informational."]
+          text = "\n".join(out) + "\n"
+          if re.search(r"BEGIN [A-Z ]*(?:CERTIFICATE|PRIVATE KEY)|PRIVATE KEY", text):
+              raise SystemExit("refusing to print: output looks like key material")
+          with open(E["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(text)
+          print(text)
+          raise SystemExit(0 if not problems else 1)
           PY
 
       - name: Remove the client certificate and the fetched index files
         if: always()
-        run: |
-          rm -rf "$RUNNER_TEMP/pgedge-repo-client" "$RUNNER_TEMP/channel-metadata-work"
-          test ! -e "$RUNNER_TEMP/pgedge-repo-client"
-
-      - name: Upload the version listing (no certificate, no index files)
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        with:
-          name: channel-metadata-a53dce7-${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/channel-metadata-out/
-          if-no-files-found: warn
-          retention-days: 30
+        run: rm -rf "$RUNNER_TEMP/pgedge-repo-client" "$RUNNER_TEMP/ace-cells-work"

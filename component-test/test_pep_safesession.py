@@ -1214,20 +1214,23 @@ def test_safesession_blocks_ddl(container_name, container_type):
     print(f"\n--- SafeSession: DDL is blocked for a restricted role on {container_name} ---")
 
     try:
-        exit_code, output = _psql_session(container, pgbin, pguser, f"""
-DROP TABLE IF EXISTS {table} CASCADE;
-DROP ROLE IF EXISTS {role};
-CREATE ROLE {role};
-GRANT CREATE ON SCHEMA public TO {role};
-SET pgedge_safesession.roles = '{role}';
-SET SESSION AUTHORIZATION {role};
-{IDENTITY_SQL}
-\\set ON_ERROR_STOP off
-CREATE TABLE {table} (id int);
-\\set ON_ERROR_STOP on
-RESET SESSION AUTHORIZATION;
-SELECT 'DDL_TABLE_EXISTS=' || count(*) FROM pg_class WHERE relname = '{table}';
-""")
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_ddl_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_ddl;",
+            "CREATE ROLE pep_ss_ddl;",
+            "GRANT CREATE ON SCHEMA public TO pep_ss_ddl;",
+            "SET pgedge_safesession.roles = 'pep_ss_ddl';",
+            "SET SESSION AUTHORIZATION pep_ss_ddl;",
+            IDENTITY_SQL,
+            "\\set ON_ERROR_STOP off",
+            "CREATE TABLE pep_ss_ddl_tbl (id int);",
+            "\\set ON_ERROR_STOP on",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'DDL_TABLE_EXISTS=' || count(*) FROM pg_class WHERE relname = 'pep_ss_ddl_tbl';",
+            "",
+        ]))
         print(output)
         problems = scenario_problems(exit_code, output, [f"{role}/{role}"], ["CREATE TABLE"])
         assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
@@ -1303,18 +1306,21 @@ def test_safesession_superuser_not_restricted(container_name, container_type):
     print(f"\n--- SafeSession: superuser bypasses restriction on {container_name} ---")
 
     try:
-        exit_code, output = _psql_session(container, pgbin, pguser, f"""
-DROP TABLE IF EXISTS {table} CASCADE;
-DROP ROLE IF EXISTS {role};
-CREATE ROLE {role} SUPERUSER;
-CREATE TABLE {table} (id int);
-SET pgedge_safesession.roles = '{role}';
-SET SESSION AUTHORIZATION {role};
-{IDENTITY_SQL}
-INSERT INTO {table} VALUES (1);
-RESET SESSION AUTHORIZATION;
-SELECT 'SUPER_ROWS=' || count(*) FROM {table};
-""")
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_super_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_super;",
+            "CREATE ROLE pep_ss_super SUPERUSER;",
+            "CREATE TABLE pep_ss_super_tbl (id int);",
+            "SET pgedge_safesession.roles = 'pep_ss_super';",
+            "SET SESSION AUTHORIZATION pep_ss_super;",
+            IDENTITY_SQL,
+            "INSERT INTO pep_ss_super_tbl VALUES (1);",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'SUPER_ROWS=' || count(*) FROM pep_ss_super_tbl;",
+            "",
+        ]))
         print(output)
         problems = scenario_problems(exit_code, output, [f"{role}/{role}"])
         assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"
@@ -1348,25 +1354,28 @@ def test_safesession_set_role_cannot_bypass(container_name, container_type):
     print(f"\n--- SafeSession: SET ROLE cannot bypass restriction on {container_name} ---")
 
     try:
-        exit_code, output = _psql_session(container, pgbin, pguser, f"""
-DROP TABLE IF EXISTS {table} CASCADE;
-DROP ROLE IF EXISTS {restricted};
-DROP ROLE IF EXISTS {unrestricted};
-CREATE ROLE {unrestricted};
-CREATE ROLE {restricted} IN ROLE {unrestricted};
-CREATE TABLE {table} (id int);
-GRANT INSERT ON {table} TO {unrestricted};
-SET pgedge_safesession.roles = '{restricted}';
-SET SESSION AUTHORIZATION {restricted};
-SET ROLE {unrestricted};
-{IDENTITY_SQL}
-\\set ON_ERROR_STOP off
-INSERT INTO {table} VALUES (1);
-\\set ON_ERROR_STOP on
-RESET ROLE;
-RESET SESSION AUTHORIZATION;
-SELECT 'BYPASS_ROWS=' || count(*) FROM {table};
-""")
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_byp_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_byp_ro;",
+            "DROP ROLE IF EXISTS pep_ss_byp_rw;",
+            "CREATE ROLE pep_ss_byp_rw;",
+            "CREATE ROLE pep_ss_byp_ro IN ROLE pep_ss_byp_rw;",
+            "CREATE TABLE pep_ss_byp_tbl (id int);",
+            "GRANT INSERT ON pep_ss_byp_tbl TO pep_ss_byp_rw;",
+            "SET pgedge_safesession.roles = 'pep_ss_byp_ro';",
+            "SET SESSION AUTHORIZATION pep_ss_byp_ro;",
+            "SET ROLE pep_ss_byp_rw;",
+            IDENTITY_SQL,
+            "\\set ON_ERROR_STOP off",
+            "INSERT INTO pep_ss_byp_tbl VALUES (1);",
+            "\\set ON_ERROR_STOP on",
+            "RESET ROLE;",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'BYPASS_ROWS=' || count(*) FROM pep_ss_byp_tbl;",
+            "",
+        ]))
         print(output)
         # The session user stays the restricted role while the current role is the unrestricted
         # one: the INSERT has the privilege, so only SafeSession can reject it.
@@ -1404,19 +1413,22 @@ def test_safesession_unlisted_role_is_not_restricted(container_name, container_t
     print(f"\n--- SafeSession: unlisted role keeps write access on {container_name} ---")
 
     try:
-        exit_code, output = _psql_session(container, pgbin, pguser, f"""
-DROP TABLE IF EXISTS {table} CASCADE;
-DROP ROLE IF EXISTS {role};
-CREATE ROLE {role};
-CREATE TABLE {table} (id int);
-GRANT INSERT ON {table} TO {role};
-SET pgedge_safesession.roles = 'pep_ss_some_other_role';
-SET SESSION AUTHORIZATION {role};
-{IDENTITY_SQL}
-INSERT INTO {table} VALUES (1);
-RESET SESSION AUTHORIZATION;
-SELECT 'FREE_ROWS=' || count(*) FROM {table};
-""")
+        # Literal SQL: the role and table names are the fixed values above.
+        exit_code, output = _psql_session(container, pgbin, pguser, "\n".join([
+            "",
+            "DROP TABLE IF EXISTS pep_ss_free_tbl CASCADE;",
+            "DROP ROLE IF EXISTS pep_ss_free;",
+            "CREATE ROLE pep_ss_free;",
+            "CREATE TABLE pep_ss_free_tbl (id int);",
+            "GRANT INSERT ON pep_ss_free_tbl TO pep_ss_free;",
+            "SET pgedge_safesession.roles = 'pep_ss_some_other_role';",
+            "SET SESSION AUTHORIZATION pep_ss_free;",
+            IDENTITY_SQL,
+            "INSERT INTO pep_ss_free_tbl VALUES (1);",
+            "RESET SESSION AUTHORIZATION;",
+            "SELECT 'FREE_ROWS=' || count(*) FROM pep_ss_free_tbl;",
+            "",
+        ]))
         print(output)
         problems = scenario_problems(exit_code, output, [f"{role}/{role}"])
         assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"

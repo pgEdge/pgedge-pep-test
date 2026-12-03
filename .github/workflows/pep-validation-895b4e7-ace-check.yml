@@ -33,9 +33,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The frozen testcase inventory of component-test/test_pep_ace.py at the candidate (blob 6d1c582d, the same
-  # blob as at 534d1bb, 9c6e993 and f16d9f5), collected locally with pytest --collect-only; {C} is
-  # <container>-<rhel|deb>. Every case must report exactly these, once each, in this order.
+  # The frozen testcase inventory of component-test/test_pep_ace.py at the candidate (blob 56b09b28). It is the
+  # inventory collected locally with pytest --collect-only from blob 6d1c582d (534d1bb, 9c6e993, f16d9f5, a53dce7);
+  # the two blobs differ only in the RPM signing-key URL line. {C} is <container>-<rhel|deb>. Every case must
+  # report exactly these, once each, in this order.
   INVENTORY_JSON: |
     {"classname": "component-test.test_pep_ace",
      "tests": ["test_install_prerequisites[{C}]", "test_configure_repository[{C}]", "test_component_install[{C}]",

@@ -22,15 +22,14 @@ name: PEP channel metadata read at a53dce7 (temporary)
 # It never downloads a package file (.rpm/.deb), never installs anything from
 # the pgEdge repositories, never prints or uploads the certificate or key, and
 # publishes nothing. Integration validation input only: index metadata says
-# what a channel offers at read time; it is not a product test and not QA
-# certification.
+# what a channel offers at read time; it is not a product test and not
+# application QA.
 # Fresh run only: never re-run jobs of this run; push a new commit for a new read.
 on:
   push:
     branches: [validate/pep-a53dce7-channel-metadata]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: validate-pep-a53dce7-channel-metadata
@@ -46,18 +45,16 @@ env:
 jobs:
   read:
     name: Read channel index metadata (no package files)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
+    permissions: {}
     steps:
       - name: Make sure zstd is available (daily RPM metadata is .zst)
         run: |
           set -euo pipefail
-          if ! command -v zstd >/dev/null 2>&1; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends zstd
-          fi
+          # Never install it here: that would download a package archive.
+          command -v zstd >/dev/null 2>&1 ||
+            { echo "::error::zstd is not on this runner image; stopping instead of installing it"; exit 1; }
           zstd --version
 
       - name: Stage the client certificate (contents never printed)

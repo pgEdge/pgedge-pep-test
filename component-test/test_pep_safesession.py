@@ -1154,8 +1154,9 @@ def test_safesession_restricted_role_blocks_writes(container_name, container_typ
     print(f"\n--- SafeSession: restricted role is read-only on {container_name} ---")
 
     try:
-        exit_code, output = _psql_session(container, pgbin, pguser, f"""
-DROP TABLE IF EXISTS {table} CASCADE;
+        exit_code, output = _psql_session(container, pgbin, pguser, (
+            "\n"  # nosec B608 - fixed test role and table names and the IDENTITY_SQL constant
+            f"""DROP TABLE IF EXISTS {table} CASCADE;
 DROP ROLE IF EXISTS {role};
 CREATE ROLE {role};
 CREATE TABLE {table} (id int, val text);
@@ -1172,7 +1173,7 @@ DELETE FROM {table} WHERE id = 2;
 \\set ON_ERROR_STOP on
 RESET SESSION AUTHORIZATION;
 SELECT 'FINAL_ROWS=' || count(*) FROM {table};
-""")  # nosec B608 - fixed test role and table names and the IDENTITY_SQL constant
+"""))
         print(output)
         problems = scenario_problems(exit_code, output, [f"{role}/{role}"], ["INSERT", "UPDATE", "DELETE"])
         assert not problems, f"Untrusted scenario ({'; '.join(problems)}):\n{output}"

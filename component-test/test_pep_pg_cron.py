@@ -29,7 +29,6 @@ extension's default_version (PG_CRON_EXTENSION_VERSION) is 1.6.
 """
 import os
 import sys
-import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -64,7 +63,7 @@ repo = os.getenv("REPO", "release")
 upgrade_repo = os.getenv("UPGRADE_REPO", "staging")
 skip_cleanup = os.getenv("SKIP_CLEANUP", "false").lower() == "true"
 pgport = os.getenv("PG_PORT", "5432")
-pgdata = os.getenv("PG_DATA_DIR", "/tmp/n1")
+pgdata = os.getenv("PG_DATA_DIR", "/tmp/n1")  # nosec B108 - same value as PG_DATA_DIR in .env and configuration/config*.env; dedicated test containers or instances
 pg_major_version = os.getenv("PG_MAJOR_VERSION", "16")
 pg_cron_version = os.getenv(f"PGEDGE_PG_CRON_{pg_major_version}_VERSION", "1.6.8-1")
 
@@ -513,7 +512,7 @@ def test_verify_sbom(container_name, container_type):
 
     if container_type == "rhel":
         exit_code, output = container.exec_run(
-            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://dnf.pgedge.com/keys/pgedge-rsa.pub",
+            f"wget -q -O {sbom_dir}/pgedge-rsa.pub https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub",
             user="root",
         )
         assert exit_code == 0, f"Failed to download pgedge-rsa.pub: {output.decode()}"

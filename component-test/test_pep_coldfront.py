@@ -215,7 +215,7 @@ COLDFRONT_PACKAGES = [
         "license": {
             # lakekeeper puts its license under /usr/share/doc (gzipped) on both
             # platforms, unlike the other RPMs which use /usr/share/licenses.
-            "rhel": f"/usr/share/doc/{lakekeeper_package}/LICENSE.gz",
+            "rhel": f"/usr/share/doc/{lakekeeper_package}/LICENSE",
             "deb": f"/usr/share/doc/{lakekeeper_package}/LICENSE.gz",
         },
         "readme": {

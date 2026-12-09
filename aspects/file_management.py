@@ -437,6 +437,14 @@ def verify_bundled_files(
         # Remove any remaining isolated numeric directory names that look like version folders
         normalized = re.sub(r'/(\d{2,4})/', '/version/', normalized)
 
+        # Collapse CPU-architecture tokens (e.g. linux_amd64 / linux_arm64 ->
+        # linux_arch) so a bundled file matches regardless of the build
+        # architecture. Some packages (e.g. coldfront-duckdb-extensions) ship
+        # their files under a per-arch directory, but the expected-output is
+        # captured on a single arch; comparing the file itself, not the arch
+        # directory, keeps the check valid on both amd64 and arm64.
+        normalized = re.sub(r'linux_(?:amd64|arm64|x86_64|aarch64)', 'linux_arch', normalized)
+
         # Trim redundant slashes
         normalized = re.sub(r'/{2,}', '/', normalized)
 

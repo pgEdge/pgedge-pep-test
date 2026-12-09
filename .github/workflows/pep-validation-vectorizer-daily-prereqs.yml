@@ -1,0 +1,659 @@
+name: Vectorizer build prerequisites on daily (temporary, read-only)
+# Temporary, branch-scoped and never merged. pgEdge/pgedge-pep-test is PUBLIC, so this run's log and
+# step summary are public. It answers one question for the pgEdge/pgedge-vectorizer release rehearsal
+# (PR #89, head a13067c): does the daily channel list every pgEdge package that the 56 planned build
+# cells install, at versions that satisfy each other?
+#
+# It reads index metadata only, with the repository client certificate:
+# - RPM, el9/el10 x x86_64/aarch64: repomd.xml and the primary index of the arch and noarch repos;
+# - DEB, jammy/noble/resolute/bookworm/trixie x amd64/arm64: Release (or InRelease) and Packages.
+# Each index is checked against its repomd.xml or Release checksum. Any other URL is refused, so no
+# package file is downloaded. Nothing is installed or published, no artifact is uploaded and no
+# message is sent. The output is limited to yes / no / not determined per cell, the newest version of
+# each cell's development package, and the names and version constraints of missing or
+# not-determined pgEdge dependencies. The client certificate, its key and raw index content are
+# never printed.
+#
+# Build roots at pgedge-vectorizer a13067c:
+# - RPM: `dnf builddep` on pkg/rpm/pgedge_vectorizer.spec installs pgedge-postgresql<NN>-devel.
+# - DEB: `apt-get build-dep .` on pkg/deb/debian/control.in installs pgedge-postgresql-all,
+#   pgedge-postgresql-server-dev-<NN> and pgedge-postgresql-server-dev-all.
+# The check follows Requires/Depends from those roots through every pgEdge package. It reports what the
+# daily indexes list; it is not proof that apt or dnf can complete the build (no full dependency solve;
+# Conflicts, Breaks, Obsoletes and file (path) dependencies are not evaluated). A cell is "not
+# determined", never "yes", when the walk selects one package at two versions, or a DEB version other
+# than the newest listed (apt's candidate); when a pgEdge dependency needs a version-range provide, a
+# caret (^) version, an operator without a version, an arch qualifier or a form it cannot parse; when
+# an RPM rich dependency names a pgedge- package; or when the walk fails. Distro, EPEL and LLVM
+# packages, mirrors, and whether the listed files download are out of scope.
+#
+# Fresh run only: never re-run this run's jobs; push a new commit for a new read.
+on:
+  push:
+    branches: [validate/pep-43bf75d-vectorizer-daily-prereqs]
+
+permissions: {}
+
+concurrency:
+  group: validate-pep-vectorizer-daily-prereqs
+  cancel-in-progress: false
+
+jobs:
+  daily-prereqs:
+    name: Vectorizer build prerequisites on daily, 56 cells (sanitized)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Make sure zstd is available (RPM metadata may be .zst)
+        run: |
+          set -euo pipefail
+          # Never install it here: that would download a package archive.
+          command -v zstd >/dev/null 2>&1 ||
+            { echo "::error::zstd is not on this runner image; stopping instead of installing it"; exit 1; }
+
+      - name: Stage the client certificate (contents never printed)
+        env:
+          PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}
+          PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/pgedge-repo-client"
+          rm -rf "$d"
+          mkdir -m 700 "$d"
+          crt="${PGEDGE_REPO_CLIENT_CRT//[[:space:]]/}"
+          key="${PGEDGE_REPO_CLIENT_KEY//[[:space:]]/}"
+          if [ -z "$crt" ] || [ -z "$key" ]; then
+            echo "::error::PGEDGE_REPO_CLIENT_CRT and PGEDGE_REPO_CLIENT_KEY must both be available to this run"
+            exit 1
+          fi
+          unset crt key
+          printf '%s\n' "$PGEDGE_REPO_CLIENT_CRT" > "$d/client.crt"
+          printf '%s\n' "$PGEDGE_REPO_CLIENT_KEY" > "$d/client.key"
+          echo "Client certificate pair staged under RUNNER_TEMP, mode 0600."
+
+      - name: Check the 56 build cells against daily (sanitized output only)
+        env:
+          CERT_DIR: ${{ runner.temp }}/pgedge-repo-client
+          WORK_DIR: ${{ runner.temp }}/daily-prereqs-work
+        run: |
+          python3 -I - <<'PY'
+          import gzip, hashlib, io, lzma, os, re, subprocess, time
+          import xml.etree.ElementTree as ET
+
+          RPM_ROOT = "https://dnf.pgedge.com/daily/"
+          DEB_ROOT = "https://apt.pgedge.com/daily/"
+          RPM_PLATFORMS = [("9", "x86_64"), ("9", "aarch64"), ("10", "x86_64"), ("10", "aarch64")]
+          CODENAMES = ("jammy", "noble", "resolute", "bookworm", "trixie")
+          DEB_PLATFORMS = [(c, a) for c in CODENAMES for a in ("amd64", "arm64")]
+          PG_MAJORS = ("16", "17", "18", "19")
+          # Built from the pgEdge PostgreSQL sources without the pgedge- prefix. A versioned dependency
+          # on one of these must be met by the pgEdge index, never assumed to come from the distro.
+          DEB_PGEDGE_UNPREFIXED = {"libpq5", "libpq-dev", "libecpg6", "libecpg-dev", "libecpg-compat3",
+                                   "libpgtypes3"}
+
+
+          def make_safe_url(rpm_root, deb_root):
+              cn = "|".join(CODENAMES)
+              return re.compile(
+                  re.escape(rpm_root) + r"(?:9|10)/RPMS/(?:x86_64|aarch64|noarch)/repodata/"
+                  r"(?:repomd\.xml|[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?)"
+                  r"|" + re.escape(deb_root) + r"(?P<cn>" + cn + r")/dists/(?P=cn)/"
+                  r"(?:Release|InRelease|main/binary-(?:amd64|arm64)/Packages(?:\.gz|\.xz)?)")
+
+
+          SAFE_URL = make_safe_url(RPM_ROOT, DEB_ROOT)
+          COUNTER = [0]
+
+
+          def fetch(url):
+              """curl with the client certificate. Returns (path or None, short status). Prints nothing."""
+              if not SAFE_URL.fullmatch(url):
+                  raise SystemExit("refusing a URL outside the daily index files")
+              E = os.environ
+              COUNTER[0] += 1
+              dest = os.path.join(E["WORK_DIR"], "f%03d" % COUNTER[0])
+              p = subprocess.run(["curl", "-q", "--silent", "--fail", "--proto", "=https", "--tlsv1.2",
+                                  "--cert", os.path.join(E["CERT_DIR"], "client.crt"),
+                                  "--key", os.path.join(E["CERT_DIR"], "client.key"),
+                                  "--max-filesize", "104857600", "--connect-timeout", "30", "--max-time", "300",
+                                  "--retry", "2", "--retry-delay", "5", "--output", dest,
+                                  "--write-out", "%{http_code}", url],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+              code = p.stdout.strip() or "000"
+              if p.returncode == 0 and code == "200" and os.path.exists(dest):
+                  return dest, "read"
+              return None, "not read (http %s, curl exit %s)" % (code, p.returncode)
+
+
+          def digest(path, kind="sha256"):
+              h = hashlib.new(kind)
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def decompress(name, path):
+              if name.endswith(".zst"):
+                  return subprocess.run(["zstd", "-dc", "--", path], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, check=True).stdout
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              if name.endswith(".gz"):
+                  return gzip.decompress(data)
+              if name.endswith(".xz"):
+                  return lzma.decompress(data)
+              return data
+
+
+          # ---- version ordering: rpmvercmp and dpkg verrevcmp ----
+          def _seg(s):
+              return re.findall(r"[0-9]+|[a-zA-Z]+|~", s)
+
+
+          def rpmvercmp(a, b):
+              if a == b:
+                  return 0
+              sa, sb = _seg(a), _seg(b)
+              for x, y in zip(sa, sb):
+                  if x == "~" or y == "~":
+                      if x != y:
+                          return -1 if x == "~" else 1
+                      continue
+                  if x.isdigit() != y.isdigit():
+                      return 1 if x.isdigit() else -1
+                  c = (int(x) > int(y)) - (int(x) < int(y)) if x.isdigit() else (x > y) - (x < y)
+                  if c:
+                      return c
+              if len(sa) == len(sb):
+                  return 0
+              longer = sa if len(sa) > len(sb) else sb
+              r = -1 if longer[min(len(sa), len(sb))] == "~" else 1
+              return r if len(sa) > len(sb) else -r
+
+
+          def rpm_cmp(a, b):
+              if a[0] != b[0]:
+                  return (a[0] > b[0]) - (a[0] < b[0])
+              return rpmvercmp(a[1], b[1]) or (rpmvercmp(a[2], b[2]) if a[2] and b[2] else 0)
+
+
+          def _order(c):
+              if c == "~":
+                  return -1
+              if c.isdigit() or not c:
+                  return 0
+              if c.isalpha():
+                  return ord(c)
+              return ord(c) + 256
+
+
+          def verrevcmp(a, b):
+              i = j = 0
+              while i < len(a) or j < len(b):
+                  diff = 0
+                  while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+                      ac = _order(a[i]) if i < len(a) else 0
+                      bc = _order(b[j]) if j < len(b) else 0
+                      if ac != bc:
+                          return ac - bc
+                      i += 1
+                      j += 1
+                  while i < len(a) and a[i] == "0":
+                      i += 1
+                  while j < len(b) and b[j] == "0":
+                      j += 1
+                  while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+                      if not diff:
+                          diff = ord(a[i]) - ord(b[j])
+                      i += 1
+                      j += 1
+                  if i < len(a) and a[i].isdigit():
+                      return 1
+                  if j < len(b) and b[j].isdigit():
+                      return -1
+                  if diff:
+                      return diff
+              return 0
+
+
+          def deb_split(s):
+              e, rest = s.split(":", 1) if ":" in s else ("0", s)
+              u, _, r = rest.rpartition("-") if "-" in rest else (rest, "", "")
+              return int(e or 0), u, r
+
+
+          def deb_cmp(a, b):
+              ea, ua, ra = deb_split(a)
+              eb, ub, rb = deb_split(b)
+              if ea != eb:
+                  return (ea > eb) - (ea < eb)
+              return verrevcmp(ua, ub) or verrevcmp(ra, rb)
+
+
+          RPM_OPS = {"EQ": lambda c: c == 0, "GE": lambda c: c >= 0, "GT": lambda c: c > 0,
+                     "LE": lambda c: c <= 0, "LT": lambda c: c < 0}
+          DEB_OPS = {"<<": lambda c: c < 0, "<=": lambda c: c <= 0, "=": lambda c: c == 0,
+                     ">=": lambda c: c >= 0, ">>": lambda c: c > 0}
+
+
+          # ---- RPM ----
+          RNS = "{http://linux.duke.edu/metadata/repo}"
+          CNS = "{http://linux.duke.edu/metadata/common}"
+          PNS = "{http://linux.duke.edu/metadata/rpm}"
+
+
+          def _evr(el):
+              if el is None or el.get("ver") is None:
+                  return None
+              return (int(el.get("epoch") or 0), el.get("ver") or "", el.get("rel") or "")
+
+
+          def read_rpm_repo(base, arch, pkgs):
+              """Adds the packages of one repo to pkgs. Returns a status string ("read" on success)."""
+              path, st = fetch(base + "repodata/repomd.xml")
+              if not path:
+                  return "repomd.xml " + st
+              root = ET.parse(path).getroot()
+              prim = [d for d in root.findall(RNS + "data") if d.get("type") == "primary"]
+              if len(prim) != 1:
+                  return "repomd.xml has no single primary entry"
+              href = prim[0].find(RNS + "location").get("href", "")
+              csum = prim[0].find(RNS + "checksum")
+              if not re.fullmatch(r"repodata/[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?", href):
+                  return "unexpected primary location"
+              ppath, st = fetch(base + href)
+              if not ppath:
+                  return "primary " + st
+              want = (csum.text or "").strip() if csum is not None else ""
+              if not want or digest(ppath, csum.get("type", "sha256")) != want:
+                  return "primary checksum does not match repomd.xml"
+              for _, el in ET.iterparse(io.BytesIO(decompress(href, ppath)), events=("end",)):
+                  if el.tag != CNS + "package":
+                      continue
+                  a = el.findtext(CNS + "arch") or ""
+                  if a in (arch, "noarch"):
+                      name = el.findtext(CNS + "name") or ""
+                      fmt = el.find(CNS + "format")
+                      prov = [(e.get("name"), e.get("flags"), _evr(e)) for e in
+                              (fmt.findall(PNS + "provides/" + PNS + "entry") if fmt is not None else [])]
+                      req = [(e.get("name"), e.get("flags"), _evr(e)) for e in
+                             (fmt.findall(PNS + "requires/" + PNS + "entry") if fmt is not None else [])]
+                      evr = _evr(el.find(CNS + "version"))
+                      prov.append((name, "EQ", evr))
+                      pkgs.append({"name": name, "evr": evr, "provides": prov, "requires": req})
+                  el.clear()
+              return "read"
+
+
+          def rpm_index(pkgs):
+              by_prov = {}
+              for p in pkgs:
+                  for n, _, _ in p["provides"]:
+                      by_prov.setdefault(n, []).append(p)
+              return by_prov
+
+
+          def rpm_prov_ok(prov, req):
+              """True or False when decided; None when the versions are not compared (not evaluated)."""
+              _, pflags, pevr = prov
+              _, rflags, revr = req
+              if not rflags:
+                  return True  # unversioned require: any provide matches, as in rpm
+              if pevr is None and not pflags:
+                  return True  # unversioned provide: matches any require, as in rpm
+              if revr is None or pevr is None or pflags != "EQ" or rflags not in RPM_OPS:
+                  return None  # operator without a version, range provide or unknown flag
+              if "^" in "".join(pevr[1:] + revr[1:]):
+                  return None  # caret versions are not compared here
+              return RPM_OPS[rflags](rpm_cmp(pevr, revr))
+
+
+          def rpm_newest(cands):
+              best = None
+              for p in cands:
+                  if best is None or rpm_cmp(p["evr"], best["evr"]) > 0:
+                      best = p
+              return best
+
+
+          def rpm_req_label(req):
+              n, f, e = req
+              if not f or e is None:
+                  return n
+              sym = {"EQ": "=", "GE": ">=", "GT": ">", "LE": "<=", "LT": "<"}.get(f, f)
+              return "%s %s %s" % (n, sym, rpm_evr_str(e))
+
+
+          def rpm_evr_str(e):
+              return ("%d:" % e[0] if e[0] else "") + e[1] + ("-" + e[2] if e[2] else "")
+
+
+          def rpm_closure(by_prov, root_name):
+              """(root package or None, missing labels, not-determined labels) for one build root."""
+              root = rpm_newest([p for p in by_prov.get(root_name, []) if p["name"] == root_name])
+              if root is None:
+                  return None, [root_name], []
+              missing, undet, seen, chosen, stack = set(), set(), set(), {}, [root]
+              while stack:
+                  p = stack.pop()
+                  key = (p["name"], p["evr"])
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  chosen.setdefault(p["name"], set()).add(p["evr"])
+                  for req in p["requires"]:
+                      n = req[0] or ""
+                      if n.startswith("("):
+                          if "pgedge-" in n:
+                              undet.add(n + " (rich dependency, not evaluated)")
+                          continue
+                      if not (n.startswith("pgedge-") or n in by_prov):
+                          continue  # distro, EPEL or rpmlib: out of scope
+                      cands, ranged = [], False
+                      for q in by_prov.get(n, []):
+                          oks = [rpm_prov_ok(pr, req) for pr in q["provides"] if pr[0] == n]
+                          if True in oks:
+                              cands.append(q)
+                          elif None in oks:
+                              ranged = True
+                      if cands:
+                          stack.append(rpm_newest(cands))
+                      elif ranged:
+                          undet.add(rpm_req_label(req) + " (provide version not compared: range, caret or none)")
+                      else:
+                          missing.add(rpm_req_label(req))
+              for name, evrs in chosen.items():  # one package at two versions cannot both be installed
+                  if len(evrs) > 1:
+                      undet.add("%s selected at %d versions (%s)" % (
+                          name, len(evrs), ", ".join(sorted(rpm_evr_str(e) for e in evrs))))
+              return root, sorted(missing), sorted(undet)
+
+
+          # ---- DEB ----
+          def parse_release(text):
+              listed, section, codename = {}, None, ""
+              for ln in text.splitlines():
+                  if ln.startswith(" "):
+                      parts = ln.split()
+                      if section == "SHA256" and len(parts) == 3:
+                          listed[parts[2]] = (parts[0], int(parts[1]))
+                      continue
+                  k, _, v = ln.partition(":")
+                  section = k.strip()
+                  if section == "Codename":
+                      codename = v.strip()
+              return codename, listed
+
+
+          def read_deb_release(codename):
+              base = DEB_ROOT + codename + "/dists/" + codename + "/"
+              path, st = fetch(base + "Release")
+              signed = False
+              if not path:
+                  path, st2 = fetch(base + "InRelease")
+                  if not path:
+                      return None, "Release " + st + "; InRelease " + st2
+                  signed = True
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  text = fh.read()
+              if signed:
+                  m = re.search(r"-----BEGIN PGP SIGNED MESSAGE-----\n(?:[^\n]+\n)*\n(.*?)\n-----BEGIN PGP SIGNATURE-----",
+                                text, re.S)
+                  if not m:
+                      return None, "InRelease is not a signed message"
+                  text = m.group(1)
+              cn, listed = parse_release(text)
+              if cn != codename:
+                  return None, "Release Codename does not match"
+              return listed, "read"
+
+
+          def read_deb_packages(codename, arch, listed):
+              base = DEB_ROOT + codename + "/dists/" + codename + "/"
+              choice = [n for n in ("main/binary-%s/Packages.gz" % arch, "main/binary-%s/Packages.xz" % arch,
+                                    "main/binary-%s/Packages" % arch) if n in listed]
+              if not choice:
+                  return None, "Release lists no main/binary-%s Packages" % arch
+              name = choice[0]
+              path, st = fetch(base + name)
+              if not path:
+                  return None, "Packages " + st
+              if (digest(path), os.path.getsize(path)) != listed[name]:
+                  return None, "Packages sha256/size does not match Release"
+              pkgs = []
+              for stanza in decompress(name, path).decode("utf-8", "replace").split("\n\n"):
+                  f, last = {}, None
+                  for ln in stanza.splitlines():
+                      if ln.startswith((" ", "\t")) and last:
+                          f[last] += " " + ln.strip()
+                          continue
+                      k, _, v = ln.partition(":")
+                      last = k.strip()
+                      f[last] = v.strip()
+                  if f.get("Package") and f.get("Architecture") in (arch, "all"):
+                      pkgs.append(f)
+              return pkgs, "read"
+
+
+          def deb_index(pkgs):
+              real, virt = {}, {}
+              for f in pkgs:
+                  real.setdefault(f["Package"], []).append(f)
+                  for pv in (f.get("Provides") or "").split(","):
+                      m = re.match(r"\s*([^\s(:]+)(?::\w+)?\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*$", pv)
+                      if m and m.group(1):
+                          virt.setdefault(m.group(1), []).append((f, m.group(2)))
+              return real, virt
+
+
+          def deb_newest(cands):
+              best = None
+              for f in cands:
+                  if best is None or deb_cmp(f["Version"], best["Version"]) > 0:
+                      best = f
+              return best
+
+
+          DEP_RE = re.compile(r"\s*([^\s(:\[<]+)(?::(\w+))?\s*(?:\(\s*(<<|<=|=|>=|>>|<|>)\s*([^)\s]+)\s*\))?\s*")
+
+
+          def deb_owned(name, real, virt):
+              return name.startswith("pgedge-") or name in DEB_PGEDGE_UNPREFIXED or name in real or name in virt
+
+
+          def deb_alt_cands(alt, real, virt):
+              m = DEP_RE.fullmatch(alt)
+              if not m:
+                  return alt.strip(), None  # unparsed: not evaluated
+              name, qual, op, ver = m.groups()
+              if qual and deb_owned(name, real, virt):
+                  return name, None  # arch-qualified pgEdge dependency: not evaluated
+              op = {"<": "<=", ">": ">="}.get(op, op)
+              cands = [f for f in real.get(name, []) if not op or DEB_OPS[op](deb_cmp(f["Version"], ver))]
+              for f, pver in virt.get(name, []):
+                  if not op or (pver and DEB_OPS[op](deb_cmp(pver, ver))):
+                      cands.append(f)
+              return name, cands
+
+
+          def deb_closure(real, virt, roots):
+              """(missing labels, not-determined labels) for the given build-dependency roots."""
+              missing, undet, seen, chosen, stack = set(), set(), set(), {}, []
+              for r in roots:
+                  f = deb_newest(real.get(r, []))
+                  if f is None:
+                      missing.add(r)
+                  else:
+                      stack.append(f)
+              while stack:
+                  f = stack.pop()
+                  key = (f["Package"], f["Version"], f.get("Architecture"))
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  chosen.setdefault(f["Package"], set()).add(f["Version"])
+                  deps = ", ".join(x for x in (f.get("Pre-Depends"), f.get("Depends")) if x)
+                  for group in deps.split(","):
+                      if not group.strip():
+                          continue
+                      pick, outside, unparsed = None, False, False
+                      for alt in group.split("|"):
+                          name, cands = deb_alt_cands(alt, real, virt)
+                          if cands is None:
+                              unparsed = True
+                              continue
+                          if cands:
+                              pick = deb_newest(cands)
+                              break
+                          if not deb_owned(name, real, virt):
+                              outside = True
+                      label = re.sub(r"\s+", " ", group.strip())
+                      if pick is not None:
+                          stack.append(pick)
+                      elif outside:
+                          continue
+                      elif unparsed:
+                          undet.add(label + " (unsupported form, not evaluated)")
+                      else:
+                          missing.add(label)
+              # apt installs one version of a package, normally the newest listed (its candidate). A
+              # selection of two versions, or of an older one, is not something this walk can vouch for.
+              for name, vers in chosen.items():
+                  newest = deb_newest(real.get(name, []))["Version"]
+                  if len(vers) > 1:
+                      undet.add("%s selected at %d versions (%s)" % (name, len(vers), ", ".join(sorted(vers))))
+                  elif newest not in vers:
+                      undet.add("%s needs %s, but the newest listed is %s" % (name, next(iter(vers)), newest))
+              return sorted(missing), sorted(undet)
+
+
+          def main():
+              E = os.environ
+              os.makedirs(E["WORK_DIR"], exist_ok=True)
+              reads, rows, bad, unknown, undecided = [], [], [], [], []
+              noarch = {}
+
+              def rpm_repo(el, sub, arch):
+                  got = []
+                  try:
+                      st = read_rpm_repo("%s%s/RPMS/%s/" % (RPM_ROOT, el, sub), arch, got)
+                  except Exception as e:  # never print exception text: it could quote index content
+                      st = "error (%s)" % type(e).__name__
+                  reads.append(("RPM el%s %s" % (el, sub), st))
+                  return st, got
+
+              for el, arch in RPM_PLATFORMS:
+                  label = "el%s %s (RPM)" % (el, arch)
+                  if el not in noarch:
+                      noarch[el] = rpm_repo(el, "noarch", "noarch")
+                  ast, apkgs = rpm_repo(el, arch, arch)
+                  nst, npkgs = noarch[el]
+                  status, pkgs = [ast, nst], apkgs + npkgs
+                  cells = []
+                  if all(s == "read" for s in status):
+                      by_prov = rpm_index(pkgs)
+                      for pg in PG_MAJORS:
+                          try:
+                              root, miss, und = rpm_closure(by_prov, "pgedge-postgresql%s-devel" % pg)
+                          except Exception as e:  # never print exception text: it could quote index content
+                              root, miss, und = None, [], ["error (%s)" % type(e).__name__]
+                          cid = "el%s %s PG%s" % (el, arch, pg)
+                          if miss:
+                              bad.append((cid, miss))
+                              cells.append("**no**")
+                          elif und:
+                              undecided.append((cid, und))
+                              cells.append("not determined")
+                          else:
+                              cells.append("yes, %s" % rpm_evr_str(root["evr"]))
+                  else:
+                      for pg in PG_MAJORS:
+                          unknown.append("el%s %s PG%s" % (el, arch, pg))
+                      cells = ["not determined"] * len(PG_MAJORS)
+                  rows.append([label] + cells)
+
+              for cn in CODENAMES:
+                  try:
+                      listed, rst = read_deb_release(cn)
+                  except Exception as e:
+                      listed, rst = None, "error (%s)" % type(e).__name__
+                  reads.append(("DEB %s Release" % cn, rst))
+                  for arch in ("amd64", "arm64"):
+                      label = "%s %s (DEB)" % (cn, arch)
+                      pkgs, st = None, rst
+                      if listed is not None:
+                          try:
+                              pkgs, st = read_deb_packages(cn, arch, listed)
+                          except Exception as e:
+                              pkgs, st = None, "error (%s)" % type(e).__name__
+                          reads.append(("DEB %s %s Packages" % (cn, arch), st))
+                      cells = []
+                      if pkgs is not None:
+                          real, virt = deb_index(pkgs)
+                          for pg in PG_MAJORS:
+                              dev = "pgedge-postgresql-server-dev-%s" % pg
+                              try:
+                                  miss, und = deb_closure(real, virt, [dev, "pgedge-postgresql-all",
+                                                                       "pgedge-postgresql-server-dev-all"])
+                              except Exception as e:  # never print exception text
+                                  miss, und = [], ["error (%s)" % type(e).__name__]
+                              cid = "%s %s PG%s" % (cn, arch, pg)
+                              if miss:
+                                  bad.append((cid, miss))
+                                  cells.append("**no**")
+                              elif und:
+                                  undecided.append((cid, und))
+                                  cells.append("not determined")
+                              else:
+                                  cells.append("yes, %s" % deb_newest(real[dev])["Version"])
+                      else:
+                          for pg in PG_MAJORS:
+                              unknown.append("%s %s PG%s" % (cn, arch, pg))
+                          cells = ["not determined"] * len(PG_MAJORS)
+                      rows.append([label] + cells)
+
+              total = len(rows) * len(PG_MAJORS)
+              nd = len(unknown) + len(undecided)
+              ok = total - len(bad) - nd
+              out = ["### Vectorizer build prerequisites on the daily channel (sanitized)", "",
+                     "Read %s with the repository client certificate: index metadata only, %d requests, "
+                     "no package file downloaded, nothing installed." % (
+                         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), COUNTER[0]), "",
+                     "**Cells whose pgEdge build prerequisites the daily indexes list at consistent versions: %d/%d.** "
+                     "Missing: %d. Not determined: %d (index not read: %d; conflicting or unsupported selection: %d)."
+                     % (ok, total, len(bad), nd, len(unknown), len(undecided)), "",
+                     "| Platform | " + " | ".join("PG" + p for p in PG_MAJORS) + " |",
+                     "|---|" + "---|" * len(PG_MAJORS)]
+              out += ["| " + " | ".join(r) + " |" for r in rows]
+              if bad:
+                  out += ["", "Missing or unsatisfied pgEdge packages:"]
+                  out += ["- %s: %s" % (cid, ", ".join("`%s`" % m for m in miss)) for cid, miss in bad]
+              if undecided:
+                  out += ["", "Not determined (conflicting or unsupported selection):"]
+                  out += ["- %s: %s" % (cid, ", ".join("`%s`" % m for m in und)) for cid, und in undecided]
+              out += ["", "| Index | Status |", "|---|---|"]
+              out += ["| %s | %s |" % r for r in reads]
+              out += ["", "Cell value = the newest development package (`-devel` or `server-dev`) in the index. "
+                      "Scope: what the daily indexes list. This is not proof that apt or dnf can complete the build: "
+                      "there is no full dependency solve, and Conflicts, Breaks, Obsoletes and file (path) dependencies "
+                      "are not evaluated. Out of scope: distro, EPEL and LLVM packages, mirrors, and whether the listed "
+                      "files download."]
+              text = "\n".join(out) + "\n"
+              if re.search(r"BEGIN [A-Z ]*(?:CERTIFICATE|PRIVATE KEY)|PRIVATE KEY|PGP SIGNATURE", text):
+                  raise SystemExit("refusing to print: output looks like key material")
+              with open(E["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write(text)
+              print(text)
+              return 0 if ok == total else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+      - name: Remove the client certificate and the fetched index files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pgedge-repo-client" "$RUNNER_TEMP/daily-prereqs-work"

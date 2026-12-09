@@ -39,6 +39,7 @@ CLI_MODE=false
 PGVER=""
 PLATFORMS=""
 COMPONENTS=""
+COMPONENT_VERSION_OVERRIDE=""
 REPO_OVERRIDE=""
 SPOCK_OVERRIDE=""
 TARGET="docker"   # default: local Docker containers
@@ -85,6 +86,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --components)
       COMPONENTS="$2"
+      CLI_MODE=true
+      shift 2
+      ;;
+    --component-version)
+      COMPONENT_VERSION_OVERRIDE="$2"
       CLI_MODE=true
       shift 2
       ;;
@@ -198,6 +204,14 @@ OPTIONS:
                                   system_stats, vectorizer, zerodowntime, mcp, rag, ace, repo_health,
                                   docloader, anonymizer, pg_vectorize, pg_tokenizer, vchord_bm25, pgaudit, pgadmin4, patroni, pg_stat_monitor, ai_db_workbench, radar, spock_patroni_failover, llvmjit, ai_kb, spock, supautils, pgvector, control_plane, coldfront, safesession, pgmq, pldebugger, pg_cron, all
                           Comma-separated for multiple: lolor,postgis
+
+  --component-version <v>  Override the target component's version for this run (default: empty).
+                          Empty  -> use the version from config<PG>.env (normal behaviour).
+                          Set    -> EXACTLY ONE --components value is required; the value replaces
+                                    that component's version variable (e.g. --components lolor
+                                    --component-version 1.2.4 sets PGEDGE_LOLOR_<PG>_VERSION=1.2.4).
+                          This is the standalone-regression equivalent of --expected-version;
+                          it does not activate integration mode.
 
   --repo <repository>     Repository to use (default: staging)
                           Values: release, staging, daily
@@ -500,6 +514,82 @@ echo "Environments: ${env_list[*]}"
 echo "Platforms: ${platform_list[*]}"
 echo "Test types: ${test_type_list[*]}"
 echo "Target: ${TARGET}"
+
+# Resolve the config env variable that holds a component's version, so
+# --component-version can override exactly that variable for this run. Echoes the
+# variable NAME with its PG-major / spock-major / postgis-series placeholders
+# already substituted for the current target, or nothing when the component has
+# no single overridable version variable (the caller then errors). The
+# component->variable mapping mirrors what each component test reads from the
+# sourced config env file.
+pep_resolve_version_var() {
+  local comp="$1" pg="$2"
+  case "$comp" in
+    # Flat version variables (no PG-major infix).
+    pgbouncer)        echo "PGEDGE_PGBOUNCER_VERSION" ;;
+    pgbackrest)       echo "PGEDGE_PGBACKREST_VERSION" ;;
+    postgrest)        echo "PGEDGE_POSTGREST_VERSION" ;;
+    docloader)        echo "PGEDGE_DOCLOADER_VERSION" ;;
+    anonymizer)       echo "PGEDGE_ANONYMIZER_VERSION" ;;
+    pgadmin4)         echo "PGEDGE_PGADMIN4_VERSION" ;;
+    patroni)          echo "PGEDGE_PATRONI_VERSION" ;;
+    radar)            echo "PGEDGE_RADAR_VERSION" ;;
+    ace)              echo "PGEDGE_ACE_VERSION" ;;
+    rag)              echo "PGEDGE_RAG_SERVER_VERSION" ;;
+    ai_db_workbench)  echo "PGEDGE_AI_DBA_VERSION" ;;
+    ai_kb)            echo "PGEDGE_POSTGRES_MCP_KB_VERSION" ;;
+    supautils)        echo "PGEDGE_SUPAUTILS_VERSION" ;;
+    control_plane)    echo "PGEDGE_CONTROL_PLANE_VERSION" ;;
+    # system_stats: the config files define the flat variable; the test reads the
+    # PG-infixed name first and falls back to the flat one, so overriding the flat
+    # variable is what actually takes effect.
+    system_stats)     echo "PGEDGE_SYSTEM_STATS_VERSION" ;;
+    # PG-major-embedded version variables.
+    snowflake)        echo "PGEDGE_SNOWFLAKE_${pg}_VERSION" ;;
+    lolor)            echo "PGEDGE_LOLOR_${pg}_VERSION" ;;
+    vectorizer)       echo "PGEDGE_VECTORIZER_${pg}_VERSION" ;;
+    pg_vectorize)     echo "PGEDGE_PG_VECTORIZE_${pg}_VERSION" ;;
+    pg_tokenizer)     echo "PGEDGE_PG_TOKENIZER_${pg}_VERSION" ;;
+    vchord_bm25)      echo "PGEDGE_VCHORD_BM25_${pg}_VERSION" ;;
+    pgaudit)          echo "PGEDGE_PGAUDIT_${pg}_VERSION" ;;
+    pg_stat_monitor)  echo "PGEDGE_PG_STAT_MONITOR_${pg}_VERSION" ;;
+    pgvector)         echo "PGEDGE_PGVECTOR_${pg}_VERSION" ;;
+    safesession)      echo "PGEDGE_SAFESESSION_${pg}_VERSION" ;;
+    pgmq)             echo "PGEDGE_PGMQ_${pg}_VERSION" ;;
+    pldebugger)       echo "PGEDGE_PLDEBUGGER_${pg}_VERSION" ;;
+    pg_cron)          echo "PGEDGE_PG_CRON_${pg}_VERSION" ;;
+    # Sub-series selected by another config variable.
+    spock)            echo "PGEDGE_SPOCK${SPOCK_MAJOR:-50}_${pg}_VERSION" ;;
+    postgis)          echo "PGEDGE_POSTGIS${POSTGIS_TARGET_VERSION:-35}_${pg}_VERSION" ;;
+    # Everything else has no single overridable version variable:
+    #   server          -> reads PG_VERSION only (the PG version, not a package)
+    #   repo_health     -> meta/aggregate test over ~40 package versions
+    #   spock_patroni_failover, llvmjit -> install by package name, read no version var
+    #   zerodowntime, mcp, coldfront    -> several component versions, ambiguous
+    *)                echo "" ;;
+  esac
+}
+
+# A --component-version override targets ONE component's version variable, so it
+# is only meaningful for a single-component run, and only for a component whose
+# test reads a single version variable. Validate both here, before any Docker
+# work, so a bad combination fails fast in preview as well as in full mode.
+if [[ -n "$COMPONENT_VERSION_OVERRIDE" ]]; then
+  if [[ "${#test_type_list[@]}" -ne 1 ]]; then
+    echo "❌ --component-version '$COMPONENT_VERSION_OVERRIDE' requires exactly one --components value, but ${#test_type_list[@]} were given: ${test_type_list[*]}" >&2
+    exit 2
+  fi
+  # Overridability is independent of PG major (unsupported components resolve
+  # empty for any PG), so the first target is a fine representative here.
+  if [[ -z "$(pep_resolve_version_var "${test_type_list[0]}" "${env_list[0]}")" ]]; then
+    echo "❌ --component-version cannot target component '${test_type_list[0]}': it has no single overridable version variable." >&2
+    echo "   Unsupported: server (PG version only), repo_health (meta-test)," >&2
+    echo "   spock_patroni_failover and llvmjit (installed by package name, no version var)," >&2
+    echo "   zerodowntime, mcp, coldfront (multiple component versions)." >&2
+    echo "   Edit the version directly in the configuration/config<PG>.env files instead." >&2
+    exit 2
+  fi
+fi
 if [[ -n "$REPO_OVERRIDE" ]]; then
   echo "Repo override: $REPO_OVERRIDE"
 fi
@@ -878,6 +968,23 @@ for fam, name in selected:
   if [[ -n "$SPOCK_OVERRIDE" ]]; then
     export SPOCK_MAJOR="$SPOCK_OVERRIDE"
     echo "   Overriding SPOCK_MAJOR to: $SPOCK_OVERRIDE"
+  fi
+
+  # Apply the --component-version override, if any. Runs AFTER the config env is
+  # sourced and after SPOCK_MAJOR is finalized, so spock/postgis variable names
+  # resolve against the effective series. Exactly one component is guaranteed by
+  # the single-component gate above.
+  if [[ -n "$COMPONENT_VERSION_OVERRIDE" ]]; then
+    _comp="${test_type_list[0]}"
+    _ver_var="$(pep_resolve_version_var "$_comp" "$env")"
+    # Overridability was already validated before the loop; this is a defensive
+    # guard so an unexpected empty resolution never silently no-ops.
+    if [[ -z "$_ver_var" ]]; then
+      echo "❌ --component-version: no overridable version variable for '${_comp}' (PG${env})" >&2
+      exit 2
+    fi
+    echo "   [component-version] ${_ver_var}=${COMPONENT_VERSION_OVERRIDE} (component ${_comp}, PG${env}; was '${!_ver_var:-unset}' from config${env}.env)"
+    export "${_ver_var}=${COMPONENT_VERSION_OVERRIDE}"
   fi
 
   for platform in "${platform_list[@]}"; do

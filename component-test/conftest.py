@@ -48,6 +48,24 @@ def detect_component_from_test_file(config):
 
     # Component mapping based on test file names
     component_map = {
+        'test_pep_pg_cron': {
+            'name': 'Pg Cron',
+            'version_env': f'PGEDGE_PG_CRON_{os.getenv("PG_MAJOR_VERSION", "16")}_VERSION',
+            'version_default': '1.6.8-1',
+            'rhel_package_env': 'PG_CRON_PACKAGE',
+            'rhel_package_default': f'pgedge-pg_cron_{os.getenv("PG_MAJOR_VERSION", "16")}',
+            'deb_package_env': 'DEB_PG_CRON_PACKAGE',
+            'deb_package_default': f'pgedge-postgresql-{os.getenv("PG_MAJOR_VERSION", "16")}-cron'
+        },
+        'test_pep_pldebugger': {
+            'name': 'Pldebugger',
+            'version_env': f'PGEDGE_PLDEBUGGER_{os.getenv("PG_MAJOR_VERSION", "16")}_VERSION',
+            'version_default': '1.10',
+            'rhel_package_env': 'PLDEBUGGER_PACKAGE',
+            'rhel_package_default': f'pgedge-pldebugger_{os.getenv("PG_MAJOR_VERSION", "16")}',
+            'deb_package_env': 'DEB_PLDEBUGGER_PACKAGE',
+            'deb_package_default': f'pgedge-postgresql-{os.getenv("PG_MAJOR_VERSION", "16")}-pldebugger'
+        },
         'test_pep_pgmq': {
             'name': 'pgmq',
             'version_env': f'PGEDGE_PGMQ_{os.getenv("PG_MAJOR_VERSION", "16")}_VERSION',
@@ -271,7 +289,7 @@ def detect_component_from_test_file(config):
         'test_pep_radar': {
             'name': 'Radar',
             'version_env': 'PGEDGE_RADAR_VERSION',
-            'version_default': '1.4.1',
+            'version_default': '',
             'rhel_package_env': 'RADAR_PACKAGE',
             'rhel_package_default': 'pgedge-radar',
             'deb_package_env': 'DEB_RADAR_PACKAGE',
@@ -324,6 +342,15 @@ def detect_component_from_test_file(config):
     }
 
 
+def report_component_version(component_info):
+    """The package version a report names. In integration mode (PEP_INTEGRATION_MODE=1, exported
+    by run_pep_tf.sh together with the request) that is the request's PEP_EXPECTED_VERSION, the
+    version the run installs and checks; otherwise the component's config variable or default."""
+    if os.getenv("PEP_INTEGRATION_MODE") == "1" and os.getenv("PEP_EXPECTED_VERSION"):
+        return os.environ["PEP_EXPECTED_VERSION"]
+    return os.getenv(component_info['version_env'], component_info['version_default'])
+
+
 def pytest_configure(config):
     """Add custom metadata to pytest-html report"""
     if hasattr(config, '_metadata'):
@@ -332,7 +359,7 @@ def pytest_configure(config):
 
         # Get configuration values
         pg_major_version = os.getenv("PG_MAJOR_VERSION", "16")
-        component_version = os.getenv(component_info['version_env'], component_info['version_default'])
+        component_version = report_component_version(component_info)
         repo = os.getenv("REPO", "release")
 
         # Determine package names based on platform
@@ -373,7 +400,7 @@ def pytest_html_report_title(report):
 
     if component_info:
         component_name = component_info['name']
-        component_version = os.getenv(component_info['version_env'], component_info['version_default'])
+        component_version = report_component_version(component_info)
         report.title = f"{component_name} {component_version} Test Report (PostgreSQL {pg_major_version})"
     else:
         # Fallback to generic title

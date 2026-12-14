@@ -1,5 +1,7 @@
+import io
 import os
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -47,7 +49,8 @@ etcd_host         = os.getenv("PATRONI_ETCD_HOST", "localhost:2379")
 
 # Spock major version (e.g. "60" -> pgedge-spock60_xx). spock60 is a separate
 # major version from spock50; both coexist in the repo, so it is selectable.
-spock_major = os.getenv("SPOCK_MAJOR", "60")
+# Unset means Spock 5 (50), as in the config files; Spock 6 (beta) is opt-in.
+spock_major = os.getenv("SPOCK_MAJOR", "50")
 
 # Zodan cross-wiring script — must match the spock major. spock60 renamed
 # internal catalog columns (e.g. remote_lsn -> remote_commit_lsn), so it needs
@@ -145,10 +148,42 @@ def _copy_file_to_container(container, local_path, remote_path, msg=""):
     if isinstance(container, _SSHExecutor):
         container.put_file(str(local_path), remote_path)
         return
-    with open(local_path, "r") as fh:
-        content = fh.read()
-    _exec(container, f"cat > {remote_path} << 'PEPCOPYEOF'\n{content}\nPEPCOPYEOF",
-          msg=msg or f"Copy {remote_path}")
+    # Docker: stream the file in via the archive (tar) API. Inlining it as a
+    # `cat > ... << heredoc` bash -c argument fails for large files — a single
+    # argv element is capped at MAX_ARG_STRLEN (128 KiB on a 4 KiB-page kernel),
+    # so e.g. northwind.sql (~342 KB) aborts with "argument list too long".
+    with open(local_path, "rb") as fh:
+        data = fh.read()
+    tar_stream = io.BytesIO()
+    with tarfile.open(fileobj=tar_stream, mode="w") as tar:
+        info = tarfile.TarInfo(name=os.path.basename(remote_path))
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    dest_dir = os.path.dirname(remote_path) or "/"
+    ok = container.put_archive(dest_dir, tar_stream.getvalue())
+    assert ok, msg or f"Copy {remote_path}: put_archive to {dest_dir} failed"
+
+
+# ============================================================================
+# STEP 0 – Sanity: node ports must be distinct
+# ============================================================================
+
+def test_failover_port_layout_is_sane():
+    """Step 0: n1/n2/n3 must listen on distinct ports.
+
+    n2_port is PATRONI_FAILOVER_BASE_PORT + 1 and n3_port is
+    PATRONI_STANDBY_PORT. If they collide (e.g. base_port=6431 makes n2=6432 =
+    n3's 6432), only one server binds the port: n3 never starts and every 'n3'
+    check silently hits n2, the primary — so the read-only INSERT at step 16
+    succeeds and the failure masquerades as a spock/read-only bug. Fail here
+    instead, with the real cause.
+    """
+    ports = {"n1": n1_port, "n2": n2_port, "n3": n3_port}
+    assert len(set(ports.values())) == 3, (
+        f"Node ports must be distinct but overlap: {ports}. "
+        f"Check PATRONI_FAILOVER_BASE_PORT (n2 = base + 1) vs "
+        f"PATRONI_STANDBY_PORT (n3)."
+    )
 
 
 # ============================================================================
@@ -514,6 +549,10 @@ def test_create_patroni_yml_n2(container_name, container_type):
             container, bin_dir, pguser, quoted=False).items()
     )
 
+    # The spock.*_ddl_* parameters go in the cluster-wide DCS block below, not
+    # just via ALTER SYSTEM on n1/n2, so Patroni applies them to every member —
+    # including the n3 standby. Otherwise n3 comes up with them at their 'off'
+    # defaults and, once promoted by a failover, would replicate no DDL.
     n2_yml = f"""\
 scope: {patroni_scope}
 name: n2
@@ -544,7 +583,11 @@ bootstrap:
         max_replication_slots: 10
         max_worker_processes: 16
         track_commit_timestamp: "on"
-        shared_preload_libraries: 'spock'{output_plugin_yaml}
+        shared_preload_libraries: 'spock'
+        # Spock auto-DDL replication: cluster-wide so n3 inherits it (see note above)
+        spock.enable_ddl_replication: "on"
+        spock.include_ddl_repset: "on"
+        spock.allow_ddl_from_functions: "on"{output_plugin_yaml}
     slots:
       n3:
         type: physical
@@ -764,7 +807,7 @@ def test_start_patroni_n3(container_name, container_type):
 # ============================================================================
 
 @pytest.mark.parametrize("container_name,container_type", all_containers)
-def validate_patroni_cluster(container_name, container_type):
+def test_validate_patroni_cluster(container_name, container_type):
     """Step 13: Verify patronictl list shows n2 as Leader and n3 as Replica"""
     container_name = container_name.strip()
     if not container_name:
@@ -828,15 +871,12 @@ def test_cross_wire_n1_n2(container_name, container_type):
     pguser = config["pguser"]
     pgbin  = config["pgbin"]
 
-    with zodan_sql_script.open('r') as f:
-        zodan_content = f.read()
-
     container_zodan_path = f"/tmp/{zodan_sql}"
-    exit_code, output = container.exec_run(
-        ["bash", "-c", f"cat > {container_zodan_path} << 'SQLEOF'\n{zodan_content}\nSQLEOF"],
-        user="root"
-    )
-    assert exit_code == 0, f"Failed to copy zodan SQL to container: {output.decode()}"
+    # zodan-600.sql (~144 KB) exceeds the 128 KiB single-argv limit, so stream it
+    # in via the archive API rather than an inline heredoc, which aborts with
+    # "argument list too long" (see _copy_file_to_container).
+    _copy_file_to_container(container, zodan_sql_script, container_zodan_path,
+                            msg=f"Copy {zodan_sql} to container")
 
     # Verify the file was written correctly
     exit_code, output = container.exec_run(["wc", "-l", container_zodan_path], user="root")
@@ -880,7 +920,11 @@ def test_cross_wire_n1_n2(container_name, container_type):
     time.sleep(5)
     print(f"Cross-wiring complete: {src_node} <-> {new_node}")
 
-    # Enable auto-DDL replication on both nodes.
+    # Enable auto-DDL replication on the directly-managed nodes.
+    # n1 is standalone and n2 is the Patroni leader, so each gets it via
+    # ALTER SYSTEM here. n3 (the Patroni standby) is NOT set here: it inherits
+    # these from the cluster-wide DCS parameters block in n2.yml, so it comes up
+    # with them on and keeps them on after a failover/promotion.
     # ALTER SYSTEM must be issued in separate psql -c calls — it cannot run
     # inside a multi-statement batch sent via a single -c invocation.
     ddl_statements = [
@@ -1059,6 +1103,25 @@ def test_readonly_n3_refuses_insert(container_name, container_type):
 
     config = get_container_config(container_type)
     pguser = config["pguser"]
+
+    # First confirm n3 is actually a read-only standby. If a port collision or an
+    # unexpected promotion left a *primary* answering on n3_port, the INSERT below
+    # would succeed and the failure would read as a spock/read-only bug rather than
+    # the real cause. pg_is_in_recovery() makes the diagnosis unambiguous.
+    print(f"\nChecking n3 (port {n3_port}) is in recovery (read-only standby)")
+    rc_rec, out_rec = container.exec_run(
+        ["bash", "-c",
+         f"psql -h localhost -p {n3_port} -U {pguser} -d postgres "
+         f"-tAc 'SELECT pg_is_in_recovery();' 2>&1"],
+        user="root"
+    )
+    recovery = out_rec.decode().strip()
+    print(f"n3 pg_is_in_recovery: {recovery!r} (rc={rc_rec})")
+    assert rc_rec == 0 and recovery == "t", (
+        f"n3 (port {n3_port}) is not a read-only standby (pg_is_in_recovery={recovery!r}, "
+        f"rc={rc_rec}). A primary is answering on n3's port — check for a port collision "
+        f"(n2_port={n2_port} vs n3_port={n3_port}) or an unexpected promotion/failover."
+    )
 
     print(f"\nAttempting INSERT on n3 (port {n3_port}) — should be refused")
     rc, out = container.exec_run(

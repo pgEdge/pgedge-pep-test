@@ -39,13 +39,117 @@ def test_request_registry_is_derived_from_the_policy_file():
     want = {c: tuple(e["allowed_runtime_package_names"]) for c, e in doc["components"].items()
             if "allowed_runtime_package_names" in e}
     assert pr.COMPONENT_PACKAGES == want
-    assert set(want) | {"spock"} == set(doc["components"])
+    # every other entry is PG-coupled (derived from the file, so registering one needs no edit here)
+    coupled = {c for c, e in doc["components"].items() if e.get("pg_coupled") is True}
+    assert "spock" in coupled and not coupled & set(want)
+    assert set(want) | coupled == set(doc["components"])
 
 
 def test_policy_defines_both_rag_and_smoke():
     # rag retains canonical-first order; the internal synthetic fixture component is present
     assert pr.COMPONENT_PACKAGES["rag"] == ("pgedge-rag-server2", "pgedge-rag-server")
     assert pr.COMPONENT_PACKAGES["pgedge-capture-smoke"] == ("pgedge-capture-smoke",)
+
+
+def test_policy_defines_ace_as_one_flat_component():
+    # one runtime package; no capture-time binary expectation (the ACE test checks the binary itself)
+    assert pr.COMPONENT_PACKAGES["ace"] == ("pgedge-ace",)
+    assert pr.COMPONENT_POLICY["ace"] == {"allowed_runtime_package_names": ["pgedge-ace"],
+                                          "expected_binary_version": ""}
+
+
+def test_request_accepts_ace_and_rejects_crossed_packages():
+    req = pr.normalize_request(_req(component="ace", package_name="pgedge-ace", expected_version="3.0.0"))
+    assert (req["component"], req["package_name"]) == ("ace", "pgedge-ace")
+    with pytest.raises(pr.RequestError, match="does not match component 'ace'"):
+        pr.normalize_request(_req(component="ace", package_name="pgedge-rag-server2"))
+    with pytest.raises(pr.RequestError, match="does not match component 'rag'"):
+        pr.normalize_request(_req(package_name="pgedge-ace"))
+
+
+def test_policy_defines_radar_as_one_flat_component():
+    # one PG-independent runtime package, the same name in both families; no capture-time binary
+    # expectation (the radar test checks the binary itself)
+    assert pr.COMPONENT_PACKAGES["radar"] == ("pgedge-radar",)
+    assert pr.COMPONENT_POLICY["radar"] == {"allowed_runtime_package_names": ["pgedge-radar"],
+                                            "expected_binary_version": ""}
+
+
+def test_request_accepts_radar_and_rejects_crossed_packages():
+    for family, alias in (("rpm", "rocky9-amd64"), ("deb", "debian13-amd64")):
+        req = pr.normalize_request(_req(component="radar", package_name="pgedge-radar", expected_version="9.8.7",
+                                        family=family, container_alias=alias))
+        assert (req["component"], req["package_name"], req["family"]) == ("radar", "pgedge-radar", family)
+    for other in ("pgedge-ace", "pgedge-rag-server2"):
+        with pytest.raises(pr.RequestError, match="does not match component 'radar'"):
+            pr.normalize_request(_req(component="radar", package_name=other))
+    for component in ("ace", "rag"):
+        with pytest.raises(pr.RequestError, match="does not match component '%s'" % component):
+            pr.normalize_request(_req(component=component, package_name="pgedge-radar"))
+
+
+@pytest.mark.parametrize("component,package", [("docloader", "pgedge-docloader"),
+                                               ("anonymizer", "pgedge-anonymizer")])
+def test_policy_defines_docloader_and_anonymizer_as_flat_components(component, package):
+    # one PG-independent runtime package each, the same name in both families; no capture-time binary
+    # expectation (each component test checks its binary itself)
+    assert pr.COMPONENT_PACKAGES[component] == (package,)
+    assert pr.COMPONENT_POLICY[component] == {"allowed_runtime_package_names": [package],
+                                              "expected_binary_version": ""}
+
+
+@pytest.mark.parametrize("component,package", [("docloader", "pgedge-docloader"),
+                                               ("anonymizer", "pgedge-anonymizer")])
+def test_request_accepts_docloader_and_anonymizer_and_rejects_crossed_packages(component, package):
+    for family, alias in (("rpm", "rocky9-amd64"), ("deb", "debian13-amd64")):
+        req = pr.normalize_request(_req(component=component, package_name=package, expected_version="9.8.7",
+                                        family=family, container_alias=alias))
+        assert (req["component"], req["package_name"], req["family"]) == (component, package, family)
+    for other in ("pgedge-radar", "pgedge-ace", "pgedge-docloader", "pgedge-anonymizer"):
+        if other != package:
+            with pytest.raises(pr.RequestError, match="does not match component '%s'" % component):
+                pr.normalize_request(_req(component=component, package_name=other))
+    for owner in ("radar", "ace", "rag"):
+        with pytest.raises(pr.RequestError, match="does not match component '%s'" % owner):
+            pr.normalize_request(_req(component=owner, package_name=package))
+
+
+# Multi-package flat products: one certified server package per OS/arch cell; every other runtime
+# package the release builds in the same cell is named as built but not certified, with a reason.
+_MULTI = {
+    "mcp": ("pgedge-postgres-mcp", ["pgedge-nla-cli", "pgedge-nla-web"]),
+    "ai_db_workbench": ("pgedge-ai-dba-server", ["pgedge-ai-dba-upgrade-check", "pgedge-ai-dba-collector",
+                                                 "pgedge-ai-dba-alerter", "pgedge-ai-dba-client"]),
+}
+
+
+@pytest.mark.parametrize("component", sorted(_MULTI))
+def test_policy_defines_multi_package_products_with_one_certified_server(component):
+    server, companions = _MULTI[component]
+    entry = pr.COMPONENT_POLICY[component]
+    assert pr.COMPONENT_PACKAGES[component] == (server,)
+    assert {k: v for k, v in entry.items() if k != "uncertified_reason"} == {
+        "allowed_runtime_package_names": [server], "uncertified_runtime_package_names": companions,
+        "expected_binary_version": ""}
+    assert entry["uncertified_reason"].strip()
+
+
+@pytest.mark.parametrize("component", sorted(_MULTI))
+def test_request_accepts_only_the_server_and_names_why_a_companion_is_refused(component):
+    server, companions = _MULTI[component]
+    for family, alias in (("rpm", "rocky9-amd64"), ("deb", "debian13-amd64")):
+        req = pr.normalize_request(_req(component=component, package_name=server, expected_version="9.8.7",
+                                        family=family, container_alias=alias))
+        assert (req["component"], req["package_name"]) == (component, server)
+    for companion in companions:
+        with pytest.raises(pr.RequestError, match="runtime_not_certified"):
+            pr.normalize_request(_req(component=component, package_name=companion))
+    # a package the policy does not name is refused too, never certified
+    with pytest.raises(pr.RequestError, match="package_unclassified"):
+        pr.normalize_request(_req(component=component, package_name=server + "-unlisted"))
+    for owner in ("radar", "rag"):
+        with pytest.raises(pr.RequestError, match="does not match component '%s'" % owner):
+            pr.normalize_request(_req(component=owner, package_name=server))
 
 
 def test_policy_defines_spock_as_one_pg_coupled_component():
@@ -143,7 +247,7 @@ def test_rag_package_on_spock_and_spock_package_on_rag_rejected():
 
 def test_unrelated_and_unknown_pairs_still_rejected():
     with pytest.raises(pr.RequestError):                       # unknown component
-        pr.normalize_request(_req(component="mcp", package_name="pgedge-postgres-mcp"))
+        pr.normalize_request(_req(component="not-registered", package_name="pgedge-postgres-mcp"))
     with pytest.raises(pr.RequestError):                       # rag package on smoke component
         pr.normalize_request(_req(component="pgedge-capture-smoke",
                                   package_name="pgedge-rag-server"))

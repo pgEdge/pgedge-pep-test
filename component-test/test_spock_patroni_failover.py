@@ -47,14 +47,6 @@ n2_restapi_port   = int(os.getenv("PATRONI_N2_RESTAPI_PORT", "8008"))
 n3_restapi_port   = int(os.getenv("PATRONI_N3_RESTAPI_PORT", "8009"))
 etcd_host         = os.getenv("PATRONI_ETCD_HOST", "localhost:2379")
 
-# Patroni renders postgresql.conf itself, so the output plugin allow-list has to
-# be injected into the DCS parameters block rather than passed as a GUC dict.
-# Empty string on PG releases that predate output_plugin_libraries.
-_output_plugin_yaml = "".join(
-    f"\n        {key}: '{value}'"
-    for key, value in pg_server_management.output_plugin_libraries_guc(quoted=False).items()
-)
-
 # Spock major version (e.g. "60" -> pgedge-spock60_xx). spock60 is a separate
 # major version from spock50; both coexist in the repo, so it is selectable.
 # Unset means Spock 5 (50), as in the config files; Spock 6 (beta) is opt-in.
@@ -357,8 +349,10 @@ def test_initialize_clusters(container_name, container_type):
 
     # PG >= 16.15 / 17.11 / 18.5 / 19.0beta3 require logical decoding output
     # plugins to be allow-listed before they can be loaded. Returns {} on older
-    # point releases, which do not recognise the GUC.
-    guc_parameters.update(pg_server_management.output_plugin_libraries_guc())
+    # point releases, which do not recognise the GUC. Decided by the installed
+    # server's own version, not the configured PG_VERSION.
+    guc_parameters.update(
+        pg_server_management.output_plugin_libraries_guc_for_server(container, pgbin, pguser))
 
     for node_name, pgdata, port in [("n1", "/tmp/n1", n1_port), ("n2", "/tmp/n2", n2_port)]:
         print(f"\nInitializing {node_name} at {pgdata} (port {port})")
@@ -545,6 +539,16 @@ def test_create_patroni_yml_n2(container_name, container_type):
     pguser   = config["pguser"]
     bin_dir  = config["bin_dir"]
 
+    # Patroni renders postgresql.conf itself, so the output plugin allow-list has
+    # to be injected into the DCS parameters block rather than passed as a GUC
+    # dict. Empty on PG releases that predate output_plugin_libraries; decided by
+    # the server in bin_dir that Patroni will run, not the configured PG_VERSION.
+    output_plugin_yaml = "".join(
+        f"\n        {key}: '{value}'"
+        for key, value in pg_server_management.output_plugin_libraries_guc_for_server(
+            container, bin_dir, pguser, quoted=False).items()
+    )
+
     # The spock.*_ddl_* parameters go in the cluster-wide DCS block below, not
     # just via ALTER SYSTEM on n1/n2, so Patroni applies them to every member —
     # including the n3 standby. Otherwise n3 comes up with them at their 'off'
@@ -583,7 +587,7 @@ bootstrap:
         # Spock auto-DDL replication: cluster-wide so n3 inherits it (see note above)
         spock.enable_ddl_replication: "on"
         spock.include_ddl_repset: "on"
-        spock.allow_ddl_from_functions: "on"{_output_plugin_yaml}
+        spock.allow_ddl_from_functions: "on"{output_plugin_yaml}
     slots:
       n3:
         type: physical

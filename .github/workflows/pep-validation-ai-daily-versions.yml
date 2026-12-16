@@ -1,0 +1,631 @@
+name: AI products, daily versions vs first test tags (temporary, read-only)
+# Temporary, branch-scoped and never merged. pgEdge/pgedge-pep-test is PUBLIC, so this run's log and
+# step summary are public. It answers one question before the first daily test tags of
+# pgEdge/pgedge-anonymizer v1.0.2-test1, pgEdge/pgedge-docloader v1.0.1-test1 and
+# pgEdge/pgedge-vectorizer v1.2-test1: for every target those tags publish to, what is the highest
+# version the daily index already lists for each package the tag builds, and how does it compare
+# with the new build?
+#
+# It reuses the reads, URL allow-list, checksums and version ordering of the 2026-12-09 Vectorizer
+# probe (validate/pep-43bf75d-vectorizer-daily-prereqs, eb202d6, run 48369917272). It reads index
+# metadata only, with the repository client certificate:
+# - RPM, el9/el10 x x86_64/aarch64, plus each noarch repo: repomd.xml and the primary index;
+# - DEB, jammy/noble/resolute/bookworm/trixie x amd64/arm64: Release (or InRelease) and Packages.
+# Each index is checked against its repomd.xml or Release checksum. Any other URL is refused, so no
+# package file is downloaded. Nothing is installed or published, no artifact is uploaded and no
+# message is sent. The output is limited to, per target and package, the highest listed version,
+# the number of listed versions, the new build's version and the result, plus per index a read
+# status, its entry count and its Release Date or repomd revision. The client certificate, its
+# key, hashes and raw index content are never printed.
+#
+# New builds (pkg/ at anonymizer c5cd051, docloader 16d0af0, vectorizer 552482e; version and build
+# number as pgedge-parse-release-tag b3d5a85 derives them, e.g. v1.0.2-test1 -> 1.0.2 and test1_1):
+# - RPM: Version <version>, Release <buildnum>%{?dist}, no Epoch, so 0:1.0.2-test1_1.el9. Names:
+#   pgedge-anonymizer, pgedge-docloader and pgedge-vectorizer_<PG> for PG 16-19.
+# - DEB: pkg/common.sh moves the pretag after '~' and keeps the rest as the revision, no epoch, so
+#   1.0.2~test1-1.<codename>. Names: pgedge-anonymizer, pgedge-docloader and
+#   pgedge-postgresql-<PG>-vectorizer for PG 16-19.
+# Not compared: Vectorizer's llvmjit RPMs and DEB -dbgsym packages, debuginfo, debugsource and
+# source packages.
+#
+# Result per target and package, by native ordering (rpmvercmp on epoch, version and release;
+# dpkg on epoch, upstream version and revision):
+# - absent: the index lists no version of the package;
+# - lower: every listed version is lower than the new build;
+# - equal: a listed version equals the new build (normally the same file name, which the new file
+#   replaces);
+# - higher: a listed version is higher. DEB: the new build would not be indexed, because the daily
+#   APT push rebuilds each distribution with reprepro, which keeps only the highest version of a
+#   package. RPM: DNF keeps every version and PEP pins the exact build, so the new RPM is still
+#   indexed; the row is flagged for review;
+# - not read: an index of the target was not read, did not match its checksum or lists no packages;
+# - not compared: a listed version this check cannot order (a caret, a version over 128 characters,
+#   or not a valid version).
+# "equal" and "higher" are reported separately; one row can be both. A DEB "lower" row also means
+# the listed version leaves the daily index on push. The push rebuilds from every file in the S3
+# pool, not only from what the index lists, so a higher file dropped from the index but left in the
+# pool would come back; metadata reads cannot see that. resolute is "yes" when its Release and both
+# Packages files are read, "no" when its Release and InRelease both return 403 or 404 while another
+# codename's Release was read, otherwise "not determined". There is one verdict line per product. The run is green only if every row of every
+# product is absent or lower and every index was read.
+#
+# Fresh run only: never re-run this run's jobs; push a new commit for a new read.
+on:
+  push:
+    branches: [validate/pep-eb202d6-ai-daily-versions]
+
+permissions: {}
+
+concurrency:
+  group: validate-pep-ai-daily-versions
+  cancel-in-progress: false
+
+jobs:
+  daily-versions:
+    name: Daily versions for Anonymizer, Docloader and Vectorizer test tags (sanitized)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Make sure zstd is available (RPM metadata may be .zst)
+        run: |
+          set -euo pipefail
+          # Never install it here: that would download a package archive.
+          command -v zstd >/dev/null 2>&1 ||
+            { echo "::error::zstd is not on this runner image; stopping instead of installing it"; exit 1; }
+
+      - name: Stage the client certificate (contents never printed)
+        env:
+          PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}
+          PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/pgedge-repo-client"
+          rm -rf "$d"
+          mkdir -m 700 "$d"
+          crt="${PGEDGE_REPO_CLIENT_CRT//[[:space:]]/}"
+          key="${PGEDGE_REPO_CLIENT_KEY//[[:space:]]/}"
+          if [ -z "$crt" ] || [ -z "$key" ]; then
+            echo "::error::PGEDGE_REPO_CLIENT_CRT and PGEDGE_REPO_CLIENT_KEY must both be available to this run"
+            exit 1
+          fi
+          unset crt key
+          printf '%s\n' "$PGEDGE_REPO_CLIENT_CRT" > "$d/client.crt"
+          printf '%s\n' "$PGEDGE_REPO_CLIENT_KEY" > "$d/client.key"
+          echo "Client certificate pair staged under RUNNER_TEMP, mode 0600."
+
+      - name: Compare daily index versions with the test-tag builds (sanitized output only)
+        env:
+          CERT_DIR: ${{ runner.temp }}/pgedge-repo-client
+          WORK_DIR: ${{ runner.temp }}/daily-versions-work
+        run: |
+          python3 -I - <<'PY'
+          import email.utils, gzip, hashlib, io, lzma, os, re, subprocess, time
+          import xml.etree.ElementTree as ET
+
+          RPM_ROOT = "https://dnf.pgedge.com/daily/"
+          DEB_ROOT = "https://apt.pgedge.com/daily/"
+          RPM_PLATFORMS = [("9", "x86_64"), ("9", "aarch64"), ("10", "x86_64"), ("10", "aarch64")]
+          CODENAMES = ("jammy", "noble", "resolute", "bookworm", "trixie")
+          DEB_ARCHES = ("amd64", "arm64")
+          PG_MAJORS = ("16", "17", "18", "19")
+          # (product, test tag, RPM package names, DEB package names)
+          PRODUCTS = [
+              ("Anonymizer", "v1.0.2-test1", ["pgedge-anonymizer"], ["pgedge-anonymizer"]),
+              ("Docloader", "v1.0.1-test1", ["pgedge-docloader"], ["pgedge-docloader"]),
+              ("Vectorizer", "v1.2-test1", ["pgedge-vectorizer_%s" % pg for pg in PG_MAJORS],
+               ["pgedge-postgresql-%s-vectorizer" % pg for pg in PG_MAJORS]),
+          ]
+
+
+          def make_safe_url(rpm_root, deb_root):
+              cn = "|".join(CODENAMES)
+              return re.compile(
+                  re.escape(rpm_root) + r"(?:9|10)/RPMS/(?:x86_64|aarch64|noarch)/repodata/"
+                  r"(?:repomd\.xml|[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?)"
+                  r"|" + re.escape(deb_root) + r"(?P<cn>" + cn + r")/dists/(?P=cn)/"
+                  r"(?:Release|InRelease|main/binary-(?:amd64|arm64)/Packages(?:\.gz|\.xz)?)")
+
+
+          SAFE_URL = make_safe_url(RPM_ROOT, DEB_ROOT)
+          COUNTER = [0]
+
+
+          def fetch(url):
+              """curl with the client certificate. Returns (path or None, short status). Prints nothing."""
+              if not SAFE_URL.fullmatch(url):
+                  raise SystemExit("refusing a URL outside the daily index files")
+              E = os.environ
+              COUNTER[0] += 1
+              dest = os.path.join(E["WORK_DIR"], "f%03d" % COUNTER[0])
+              p = subprocess.run(["curl", "-q", "--silent", "--fail", "--proto", "=https", "--tlsv1.2",
+                                  "--cert", os.path.join(E["CERT_DIR"], "client.crt"),
+                                  "--key", os.path.join(E["CERT_DIR"], "client.key"),
+                                  "--max-filesize", "104857600", "--connect-timeout", "30", "--max-time", "300",
+                                  "--retry", "2", "--retry-delay", "5", "--output", dest,
+                                  "--write-out", "%{http_code}", url],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+              code = p.stdout.strip() or "000"
+              if p.returncode == 0 and code == "200" and os.path.exists(dest):
+                  return dest, "read"
+              return None, "not read (http %s, curl exit %s)" % (code if code.isdigit() else "?", p.returncode)
+
+
+          def digest(path, kind="sha256"):
+              h = hashlib.new(kind)
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def decompress(name, path):
+              if name.endswith(".zst"):
+                  return subprocess.run(["zstd", "-dc", "--", path], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, check=True).stdout
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              if name.endswith(".gz"):
+                  return gzip.decompress(data)
+              if name.endswith(".xz"):
+                  return lzma.decompress(data)
+              return data
+
+
+          # ---- version ordering: rpmvercmp and dpkg verrevcmp (unchanged from the 2026-12-09 probe) ----
+          def _seg(s):
+              return re.findall(r"[0-9]+|[a-zA-Z]+|~", s)
+
+
+          def rpmvercmp(a, b):
+              if a == b:
+                  return 0
+              sa, sb = _seg(a), _seg(b)
+              for x, y in zip(sa, sb):
+                  if x == "~" or y == "~":
+                      if x != y:
+                          return -1 if x == "~" else 1
+                      continue
+                  if x.isdigit() != y.isdigit():
+                      return 1 if x.isdigit() else -1
+                  c = (int(x) > int(y)) - (int(x) < int(y)) if x.isdigit() else (x > y) - (x < y)
+                  if c:
+                      return c
+              if len(sa) == len(sb):
+                  return 0
+              longer = sa if len(sa) > len(sb) else sb
+              r = -1 if longer[min(len(sa), len(sb))] == "~" else 1
+              return r if len(sa) > len(sb) else -r
+
+
+          def rpm_cmp(a, b):
+              if a[0] != b[0]:
+                  return (a[0] > b[0]) - (a[0] < b[0])
+              return rpmvercmp(a[1], b[1]) or (rpmvercmp(a[2], b[2]) if a[2] and b[2] else 0)
+
+
+          def _order(c):
+              if c == "~":
+                  return -1
+              if c.isdigit() or not c:
+                  return 0
+              if c.isalpha():
+                  return ord(c)
+              return ord(c) + 256
+
+
+          def verrevcmp(a, b):
+              i = j = 0
+              while i < len(a) or j < len(b):
+                  diff = 0
+                  while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+                      ac = _order(a[i]) if i < len(a) else 0
+                      bc = _order(b[j]) if j < len(b) else 0
+                      if ac != bc:
+                          return ac - bc
+                      i += 1
+                      j += 1
+                  while i < len(a) and a[i] == "0":
+                      i += 1
+                  while j < len(b) and b[j] == "0":
+                      j += 1
+                  while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+                      if not diff:
+                          diff = ord(a[i]) - ord(b[j])
+                      i += 1
+                      j += 1
+                  if i < len(a) and a[i].isdigit():
+                      return 1
+                  if j < len(b) and b[j].isdigit():
+                      return -1
+                  if diff:
+                      return diff
+              return 0
+
+
+          def deb_split(s):
+              e, rest = s.split(":", 1) if ":" in s else ("0", s)
+              u, _, r = rest.rpartition("-") if "-" in rest else (rest, "", "")
+              return int(e or 0), u, r
+
+
+          def deb_cmp(a, b):
+              ea, ua, ra = deb_split(a)
+              eb, ub, rb = deb_split(b)
+              if ea != eb:
+                  return (ea > eb) - (ea < eb)
+              return verrevcmp(ua, ub) or verrevcmp(ra, rb)
+
+
+          # Only versions these accept are ordered or printed. A caret (^) is never compared here.
+          RPM_PART = re.compile(r"[A-Za-z0-9._+~]{1,128}")
+          DEB_VERSION = re.compile(r"(?:[0-9]+:)?[0-9][A-Za-z0-9.+~]*(?:-[A-Za-z0-9.+~]+)*")
+
+
+          def rpm_valid(evr):
+              e, v, r = evr
+              return bool(re.fullmatch(r"[0-9]{0,9}", e) and RPM_PART.fullmatch(v) and RPM_PART.fullmatch(r)
+                          and len(e or "0") + len(v) + len(r) + 2 <= 128)
+
+
+          def rpm_key(evr):
+              return (int(evr[0] or 0), evr[1], evr[2])
+
+
+          def rpm_str(evr):
+              return "%d:%s-%s" % rpm_key(evr)
+
+
+          def deb_valid(v):
+              return (len(v) <= 128 and bool(DEB_VERSION.fullmatch(v))
+                      and (":" not in v or len(v.split(":", 1)[0]) <= 9))
+
+
+          # ---- the new builds ----
+          def new_build(tag):
+              """(version, buildnum) as pgedge-parse-release-tag derives them: v1.0.2-test1 -> 1.0.2, test1_1."""
+              ref = tag[1:]
+              version, suffix = ref.split("-", 1)
+              return version, suffix.replace(".", "") + "_1"
+
+
+          def new_rpm(tag, el):
+              version, buildnum = new_build(tag)
+              return ("0", version, "%s.el%s" % (buildnum, el))
+
+
+          def new_deb(tag, codename):
+              version, buildnum = new_build(tag)
+              pretag, rev = buildnum.split("_", 1)  # pkg/common.sh: ${BUILDNUM%%_*}, then #*_ (Vectorizer ##*_)
+              return "%s~%s-%s.%s" % (version, pretag, rev, codename)
+
+
+          def classify(listed, new, cmp, valid, show):
+              """(result labels, highest listed as text) for one target and package."""
+              if not listed:
+                  return ["absent"], "-"
+              if not all(valid(v) for v in listed):
+                  return ["not compared"], "(a listed version is not compared)"
+              best = listed[0]
+              for v in listed[1:]:
+                  if cmp(v, best) > 0:
+                      best = v
+              labels = []
+              if any(cmp(v, new) == 0 for v in listed):
+                  labels.append("equal")
+              if cmp(best, new) > 0:
+                  labels.append("higher")
+              return labels or ["lower"], show(best)
+
+
+          # ---- RPM ----
+          RNS = "{http://linux.duke.edu/metadata/repo}"
+          CNS = "{http://linux.duke.edu/metadata/common}"
+
+
+          def iso(seconds):
+              return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+          def revision_stamp(value):
+              """repomd <revision>: shown as a date when it looks like Unix seconds (2015-2100), else as digits."""
+              value = (value or "").strip()
+              if not re.fullmatch(r"[0-9]{1,12}", value):
+                  return "-"
+              n = int(value)
+              return "revision " + (iso(n) if 1420070400 <= n <= 4102444800 else value)
+
+
+          def date_stamp(value):
+              """Release Date: shown only if it parses as an RFC 2822 date."""
+              try:
+                  d = email.utils.parsedate_to_datetime((value or "").strip())
+                  return iso(d.timestamp())
+              except Exception:
+                  return "-"
+
+
+          def read_rpm_repo(base, arches, names, out, meta):
+              """Adds (name, evr) of the named packages to out. Returns a status string ("read" on success)."""
+              path, st = fetch(base + "repodata/repomd.xml")
+              if not path:
+                  return "repomd.xml " + st
+              root = ET.parse(path).getroot()
+              meta["stamp"] = revision_stamp(root.findtext(RNS + "revision"))
+              prim = [d for d in root.findall(RNS + "data") if d.get("type") == "primary"]
+              if len(prim) != 1:
+                  return "repomd.xml has no single primary entry"
+              href = prim[0].find(RNS + "location").get("href", "")
+              csum = prim[0].find(RNS + "checksum")
+              if not re.fullmatch(r"repodata/[A-Za-z0-9_-]*primary\.xml(?:\.gz|\.zst|\.xz)?", href):
+                  return "unexpected primary location"
+              ppath, st = fetch(base + href)
+              if not ppath:
+                  return "primary " + st
+              want = (csum.text or "").strip() if csum is not None else ""
+              if not want or digest(ppath, csum.get("type", "sha256")) != want:
+                  return "primary checksum does not match repomd.xml"
+              found, total = [], 0
+              for _, el in ET.iterparse(io.BytesIO(decompress(href, ppath)), events=("end",)):
+                  if el.tag != CNS + "package":
+                      continue
+                  total += 1
+                  name = el.findtext(CNS + "name") or ""
+                  if name in names and (el.findtext(CNS + "arch") or "") in arches:
+                      ver = el.find(CNS + "version")
+                      if ver is None:
+                          return "a listed package has no version"
+                      found.append((name, (ver.get("epoch") or "", ver.get("ver") or "", ver.get("rel") or "")))
+                  el.clear()
+              meta["packages"] = str(total)
+              if not total:
+                  return "not read (index lists no packages)"
+              out.extend(found)
+              return "read"
+
+
+          # ---- DEB ----
+          def parse_release(text):
+              listed, section, codename, date = {}, None, "", ""
+              for ln in text.splitlines():
+                  if ln.startswith(" "):
+                      parts = ln.split()
+                      if section == "SHA256" and len(parts) == 3:
+                          listed[parts[2]] = (parts[0], int(parts[1]))
+                      continue
+                  k, _, v = ln.partition(":")
+                  section = k.strip()
+                  if section == "Codename":
+                      codename = v.strip()
+                  elif section == "Date":
+                      date = v.strip()
+              return codename, listed, date
+
+
+          def read_deb_release(codename, meta):
+              base = DEB_ROOT + codename + "/dists/" + codename + "/"
+              path, st = fetch(base + "Release")
+              signed = False
+              if not path:
+                  path, st2 = fetch(base + "InRelease")
+                  if not path:
+                      return None, "Release " + st + "; InRelease " + st2
+                  signed = True
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  text = fh.read()
+              if signed:
+                  m = re.search(r"-----BEGIN PGP SIGNED MESSAGE-----\n(?:[^\n]+\n)*\n(.*?)\n-----BEGIN PGP SIGNATURE-----",
+                                text, re.S)
+                  if not m:
+                      return None, "InRelease is not a signed message"
+                  text = m.group(1)
+              cn, listed, date = parse_release(text)
+              meta["stamp"] = date_stamp(date)
+              if cn != codename:
+                  return None, "Release Codename does not match"
+              return listed, "read"
+
+
+          def read_deb_packages(codename, arch, listed, names, meta):
+              """([(name, version)] of the named packages, status)."""
+              base = DEB_ROOT + codename + "/dists/" + codename + "/"
+              choice = [n for n in ("main/binary-%s/Packages.gz" % arch, "main/binary-%s/Packages.xz" % arch,
+                                    "main/binary-%s/Packages" % arch) if n in listed]
+              if not choice:
+                  return None, "Release lists no main/binary-%s Packages" % arch
+              name = choice[0]
+              path, st = fetch(base + name)
+              if not path:
+                  return None, "Packages " + st
+              if (digest(path), os.path.getsize(path)) != listed[name]:
+                  return None, "Packages sha256/size does not match Release"
+              found, total = [], 0
+              for stanza in decompress(name, path).decode("utf-8", "replace").split("\n\n"):
+                  f = {}
+                  for ln in stanza.splitlines():
+                      if ln.startswith((" ", "\t")):
+                          continue
+                      k, _, v = ln.partition(":")
+                      f[k.strip()] = v.strip()
+                  if f.get("Package"):
+                      total += 1
+                  if f.get("Package") in names and f.get("Architecture") in (arch, "all"):
+                      found.append((f["Package"], f.get("Version") or ""))
+              meta["packages"] = str(total)
+              if not total:
+                  return None, "not read (index lists no packages)"
+              return found, "read"
+
+
+          def main():
+              E = os.environ
+              os.makedirs(E["WORK_DIR"], exist_ok=True)
+              rpm_names = {n for _, _, rn, _ in PRODUCTS for n in rn}
+              deb_names = {n for _, _, _, dn in PRODUCTS for n in dn}
+              reads, rows = [], []  # reads: (index, status, packages, date); rows: see row() below
+
+              def guarded(fn, *a):
+                  try:
+                      return fn(*a)
+                  except Exception as e:  # never print exception text: it could quote index content
+                      return None, "error (%s)" % type(e).__name__
+
+              def row(product, target, name, listed, new, cmp, valid, show):
+                  """(product, target, package, listed count, highest, new build, labels) for one read index."""
+                  try:
+                      labels, best = classify(listed, new, cmp, valid, show)
+                  except Exception:  # never let one odd version stop the report
+                      labels, best = ["not compared"], "(a listed version is not compared)"
+                  return (product, target, name, str(len(listed)), best, show(new), labels)
+
+              noarch = {}
+
+              def rpm_repo(el, sub, arches):
+                  got, meta = [], {}
+                  st = guarded(lambda: (None, read_rpm_repo("%s%s/RPMS/%s/" % (RPM_ROOT, el, sub), arches,
+                                                            rpm_names, got, meta)))[1]
+                  reads.append(("RPM el%s %s" % (el, sub), st, meta.get("packages", "-"), meta.get("stamp", "-")))
+                  return st, got
+
+              for el, arch in RPM_PLATFORMS:
+                  if el not in noarch:
+                      noarch[el] = rpm_repo(el, "noarch", ("noarch",))
+                  ast, apk = rpm_repo(el, arch, (arch, "noarch"))
+                  nst, npk = noarch[el]
+                  ok = ast == "read" and nst == "read"
+                  for product, tag, rn, _ in PRODUCTS:
+                      for name in rn:
+                          new = new_rpm(tag, el)
+                          if not ok:
+                              rows.append((product, "el%s %s" % (el, arch), name, "-", "-", rpm_str(new), ["not read"]))
+                              continue
+                          listed = [evr for n, evr in apk + npk if n == name]
+                          rows.append(row(product, "el%s %s" % (el, arch), name, listed, new,
+                                          lambda a, b: rpm_cmp(rpm_key(a), rpm_key(b)), rpm_valid, rpm_str))
+
+              resolute = []
+              for cn in CODENAMES:
+                  rmeta = {}
+                  listed, rst = guarded(read_deb_release, cn, rmeta)
+                  reads.append(("DEB %s Release" % cn, rst, "-", rmeta.get("stamp", "-")))
+                  if cn == "resolute":
+                      resolute.append(("Release", rst, "-"))
+                  for arch in DEB_ARCHES:
+                      pk, st, pmeta = None, "not read (Release not read)", {}
+                      if listed is not None:
+                          pk, st = guarded(read_deb_packages, cn, arch, listed, deb_names, pmeta)
+                      reads.append(("DEB %s %s Packages" % (cn, arch), st, pmeta.get("packages", "-"), "-"))
+                      if cn == "resolute":
+                          resolute.append(("%s Packages" % arch, st, pmeta.get("packages", "-")))
+                      for product, tag, _, dn in PRODUCTS:
+                          for name in dn:
+                              new = new_deb(tag, cn)
+                              if pk is None:
+                                  rows.append((product, "%s %s" % (cn, arch), name, "-", "-", new, ["not read"]))
+                                  continue
+                              vers = [v for n, v in pk if n == name]
+                              rows.append(row(product, "%s %s" % (cn, arch), name, vers, new, deb_cmp, deb_valid,
+                                              lambda v: v))
+
+              def count(label):
+                  return sum(1 for r in rows if label in r[6])
+
+              def deb_row(r):
+                  return not r[1].startswith("el")
+
+              def fam(r):
+                  return "DEB" if deb_row(r) else "RPM"
+
+              def code(v):
+                  return v if v == "-" or v.startswith("(") else "`%s`" % v
+
+              def is_clear(r):
+                  return r[6] in (["absent"], ["lower"])
+
+              n_read = sum(1 for r in reads if r[1] == "read")
+              clear = sum(1 for r in rows if is_clear(r))
+              if all(r[1] == "read" for r in resolute) and len(resolute) == 1 + len(DEB_ARCHES):
+                  res_state = "yes"
+              elif (re.match(r"Release not read \(http 40[34], [^;]*; InRelease not read \(http 40[34],", resolute[0][1])
+                    and any(r[0].startswith("DEB ") and r[0].endswith(" Release") and r[1] == "read" for r in reads)):
+                  res_state = "no"
+              else:
+                  res_state = "not determined"
+              out = ["### Daily index versions vs the first test-tag builds (sanitized)", "",
+                     "Read %s with the repository client certificate: index metadata only, %d requests, "
+                     "no package file downloaded, nothing installed." % (
+                         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), COUNTER[0]), ""]
+              for product, tag, rn, dn in PRODUCTS:
+                  out.append("- %s %s builds RPM `%s` (%s) and DEB `%s` (%s)." % (
+                      product, tag, "%s:%s-%s" % new_rpm(tag, "<9|10>"), ", ".join(rn),
+                      new_deb(tag, "<codename>"), ", ".join(dn)))
+              out += ["", "**Rows clear (absent or lower): %d/%d.** Equal-version collisions: %d. Higher listed: %d "
+                      "(DEB %d, RPM %d). Not read: %d. Not compared: %d. Indexes read: %d/%d."
+                      % (clear, len(rows), count("equal"), count("higher"),
+                         sum(1 for r in rows if "higher" in r[6] and deb_row(r)),
+                         sum(1 for r in rows if "higher" in r[6] and not deb_row(r)),
+                         count("not read"), count("not compared"), n_read, len(reads)),
+                      "", "**resolute indexed: %s.** %s." % (res_state, "; ".join(
+                          "%s: %s%s" % (n, st, (", %s entries" % c) if c != "-" else "") for n, st, c in resolute)), ""]
+              for product, _, _, _ in PRODUCTS:
+                  mine = [r for r in rows if r[0] == product]
+                  if all(is_clear(r) for r in mine):
+                      out.append("- **%s: clear.** %d/%d rows absent or lower." % (product, len(mine), len(mine)))
+                  else:
+                      n = lambda f, lab: sum(1 for r in mine if lab in r[6] and (f is None or fam(r) == f))
+                      out.append("- **%s: not clear.** DEB higher %d, DEB equal %d, RPM higher %d, RPM equal %d, "
+                                 "not read %d, not compared %d." % (
+                                     product, n("DEB", "higher"), n("DEB", "equal"), n("RPM", "higher"),
+                                     n("RPM", "equal"), n(None, "not read"), n(None, "not compared")))
+              out.append("")
+              notes = {("higher", "DEB"): " (DEB: the new build would not be indexed)",
+                       ("higher", "RPM"): " (RPM: the new build is still indexed; review)",
+                       ("equal", "DEB"): " (DEB: same version; the push replaces the listed file)",
+                       ("equal", "RPM"): " (RPM: same version; the push replaces the listed file)"}
+              for label, title in (("equal", "Equal-version collisions"), ("higher", "Higher versions listed"),
+                                   ("not read", "Not read"), ("not compared", "Not compared")):
+                  hits = [r for r in rows if label in r[6]]
+                  if hits:
+                      out += ["%s (%d):" % (title, len(hits))]
+                      out += ["- %s %s %s `%s`: listed %s, new %s%s" % (
+                          r[0], fam(r), r[1], r[2], code(r[4]), code(r[5]), notes.get((label, fam(r)), ""))
+                          for r in hits]
+                      out.append("")
+              absent = [r for r in rows if r[6] == ["absent"]]
+              out += ["Absent (%d): %s" % (len(absent), ", ".join("%s %s `%s`" % (r[0], r[1], r[2]) for r in absent)
+                                            or "none"), ""]
+              for product, _, _, _ in PRODUCTS:
+                  out += ["#### %s" % product, "", "| Target | Package | Listed | Highest listed | New build | Result |",
+                          "|---|---|---|---|---|---|"]
+                  out += ["| %s | `%s` | %s | %s | %s | %s |" % (r[1], r[2], r[3], code(r[4]), code(r[5]),
+                                                                    ", ".join(r[6]))
+                          for r in rows if r[0] == product]
+                  out.append("")
+              out += ["| Index | Status | Entries | Date |", "|---|---|---|---|"]
+              out += ["| %s | %s | %s | %s |" % r for r in reads]
+              out += ["", "The run fails unless every row is absent or lower and every index was read. "
+                      "Listed = versions of that package in the target's index (RPM: arch and noarch repos). "
+                      "Ordering: rpmvercmp on epoch, version and release; dpkg on epoch, upstream version and revision. "
+                      "A higher DEB means the new build would not be indexed (reprepro keeps only the highest version); "
+                      "a higher RPM is flagged for review (DNF keeps every version and PEP pins the exact build). "
+                      "A lower DEB leaves the daily index on push. The push rebuilds from every file in the S3 pool, "
+                      "so a higher file left in the pool but not in the index would still win; metadata reads cannot "
+                      "see that. Not compared: Vectorizer llvmjit RPMs and DEB -dbgsym "
+                      "packages, debuginfo, debugsource and source packages."]
+              text = "\n".join(out) + "\n"
+              if re.search(r"BEGIN [A-Z ]*(?:CERTIFICATE|PRIVATE KEY)|PRIVATE KEY|PGP SIGNATURE", text):
+                  raise SystemExit("refusing to print: output looks like key material")
+              with open(E["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write(text)
+              print(text)
+              return 0 if clear == len(rows) and n_read == len(reads) else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+      - name: Remove the client certificate and the fetched index files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pgedge-repo-client" "$RUNNER_TEMP/daily-versions-work"

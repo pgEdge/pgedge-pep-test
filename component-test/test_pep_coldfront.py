@@ -16,7 +16,16 @@ bundle, the per-package facts live in COLDFRONT_PACKAGES below and every
 package-scoped test is parametrized over it. Nothing here is derived by
 convention — the coupled pgedge-coldfront_{PG} and the decoupled
 pgedge-coldfront would otherwise collide on the same derived short name.
+
+Integration mode (release certification, PEP_* request env) certifies the
+extension package only: it installs the PostgreSQL server, pg_duckdb and the
+DuckDB extensions from the request's channel as unpinned prerequisites, then
+exactly the requested extension package (pinned, with checksum evidence). The
+companions' resolved name, version, release and arch are reported, audit only:
+no receipt binds their bytes.
 """
+import importlib.util as _ilu
+import json
 import os
 import sys
 import subprocess
@@ -31,8 +40,30 @@ from dotenv import load_dotenv
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from aspects import configure_repository, package_management, pg_server_management, machine_cleanup, machine_prereq_setup, file_management, container_management
 
+
+def _load_util(name):
+    """Load a shared integration helper from aspects/pipeline/ by path (no package
+    __init__ there), so these imports work however this file is loaded."""
+    spec = _ilu.spec_from_file_location(
+        name, os.path.join(os.path.dirname(__file__), '..', 'aspects', 'pipeline', name + '.py'))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# The integration-mode steps shared by the PG-coupled extension tests (one instance of each, taken
+# from pep_extension_checks, so tests that patch them reach every step).
+pep_extension_checks = _load_util('pep_extension_checks')
+pep_integration_mode = pep_extension_checks.pep_integration_mode
+pep_request_env = pep_integration_mode.pep_request_env
+_pr = pep_request_env._pr
+_pp = _pr._pp
+
 load_dotenv()
 client = docker.from_env()
+
+# Integration request built from the PEP_* env contract; None in standalone mode.
+INTEGRATION_REQUEST = pep_request_env.build_request_from_env()
 
 # Load values from env
 rhel_containers = [c.strip() for c in os.getenv("CONTAINERS", "").split(",") if c.strip()]
@@ -41,8 +72,10 @@ deb_containers = [c.strip() for c in os.getenv("DEB_CONTAINERS", "").split(",") 
 # Combine all containers with their type
 all_containers = [(c, "rhel") for c in rhel_containers] + [(c, "deb") for c in deb_containers]
 
-# Filter containers based on platform filter (if set)
-platform_filter = os.getenv("PLATFORM_FILTER", "").lower()
+# Filter containers based on platform filter (if set). In integration mode the request family is
+# authoritative and overrides any configured PLATFORM_FILTER.
+platform_filter = (INTEGRATION_REQUEST["family"] if INTEGRATION_REQUEST is not None
+                   else os.getenv("PLATFORM_FILTER", "").lower())
 if platform_filter == "rpm":
     all_containers = [(c, t) for c, t in all_containers if t == "rhel"]
 elif platform_filter == "deb":
@@ -235,6 +268,102 @@ COLDFRONT_PACKAGES = [
 ]
 
 
+def _integration_problem(request, pg_major_env):
+    """Why an integration request cannot be served by this test (None if it can); checked again
+    before anything is installed. normalize_request already rejects a package that is not the
+    coldfront extension package for the request's family and PG major; this backstop also covers a
+    request for another component and a request whose PG major disagrees with PG_MAJOR_VERSION."""
+    if request is None:
+        return None
+    policy = _pr.COMPONENT_POLICY.get(request["component"])
+    if request["component"] != "coldfront" or not _pp.is_coupled(policy):
+        return f"component {request['component']!r} is not the PG-coupled coldfront component"
+    if str(request["pg_major"]) != str(pg_major_env):
+        return f"request PG{request['pg_major']} disagrees with PG_MAJOR_VERSION={pg_major_env}"
+    why = _pp.classify(policy, request["package_name"], request["family"], request["pg_major"],
+                       request["expected_version"])
+    if why is not None:
+        return (f"package {request['package_name']!r} is not the coldfront extension for "
+                f"{request['family']} PG{request['pg_major']} ({why})")
+    return None
+
+
+INTEGRATION_PROBLEM = _integration_problem(INTEGRATION_REQUEST, pg_major_version)
+
+if INTEGRATION_REQUEST is not None:
+    # Extension-first certification: only the extension package is under test. The other four
+    # packages are either companions it installs (pg_duckdb, the DuckDB extensions) or are not
+    # certified by this caller (the Go tools, lakekeeper).
+    COLDFRONT_PACKAGES = [p for p in COLDFRONT_PACKAGES if p["key"] == "coldfront-ext"]
+
+
+def companion_prerequisites(container_type, pg_major):
+    """The extension's hard dependencies besides the server, as ``(label, package_names)`` steps
+    for pep_extension_checks.install_requested_extension: packaging/coldfront/rpm/coldfront.spec
+    Requires pgedge-pg-duckdb_<pg> and pgedge-coldfront-duckdb-extensions, deb/debian/control.in
+    Depends on the DEB equivalents, and coldfront.control has requires = 'pg_duckdb'. They come
+    unpinned from the request's channel and no receipt binds them."""
+    if container_type == "rhel":
+        pg_duckdb = [f"pgedge-pg-duckdb_{pg_major}"]
+    else:
+        pg_duckdb = [f"pgedge-postgresql-{pg_major}-pg-duckdb"]
+    return [("pg_duckdb", pg_duckdb),
+            ("coldfront-duckdb-extensions", ["pgedge-coldfront-duckdb-extensions"])]
+
+
+def installed_companions(container, container_type, request):
+    """``(companions, error)``: every installed pgedge-* package other than the requested one, with
+    the package manager's name, version, release and arch. These bytes are installed from the
+    channel and are not bound by any receipt; ``error`` is the query failure, if any."""
+    if container_type == "rhel":
+        cmd = ["rpm", "-qa", "--queryformat",
+               "%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}\\n", "pgedge-*"]
+    else:
+        cmd = ["dpkg-query", "-W", "-f=${Package}|${Version}|${Architecture}|${Status}\\n", "pgedge-*"]
+    exit_code, output = container.exec_run(cmd, user="root")
+    text = output.decode().strip()
+    if exit_code != 0:
+        return [], f"{' '.join(cmd[:2])} failed ({exit_code}): {text}"
+    companions = []
+    for line in text.splitlines():
+        parts = line.split("|")
+        if container_type == "rhel":
+            if len(parts) != 5:
+                continue
+            name, epoch, version, release, arch = parts
+            nvra = f"{name}-{'' if epoch in ('', '0') else epoch + ':'}{version}-{release}.{arch}"
+        else:
+            if len(parts) != 4 or not parts[3].endswith(" installed"):
+                continue
+            name, full, arch, _status = parts
+            epoch, _colon, upstream = full.partition(":") if ":" in full else ("0", "", full)
+            version, _dash, release = upstream.rpartition("-") if "-" in upstream else (upstream, "", "")
+            nvra = f"{name}_{full}_{arch}"
+        if name == request["package_name"]:
+            continue
+        companions.append({"name": name, "epoch": epoch, "version": version, "release": release,
+                           "arch": arch, "nvra": nvra, "bound_by_receipt": False})
+    return sorted(companions, key=lambda c: c["name"]), None
+
+
+def report_companions(container, container_type, request, channel):
+    """Audit only: print and write (PEP_COMPANION_OUT, default test-logs/companion-packages.json)
+    the resolved companions next to the requested package. Never part of the verdict."""
+    companions, error = installed_companions(container, container_type, request)
+    out = os.getenv("PEP_COMPANION_OUT", "test-logs/companion-packages.json")
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_text(json.dumps({
+        "requested_package": request["package_name"], "channel": channel,
+        "family": request["family"], "pg_major": str(request["pg_major"]),
+        "note": "installed from the channel, unpinned; no receipt binds these bytes",
+        "query_error": error, "companions": companions}, indent=2, sort_keys=True) + "\n")
+    if error:
+        print(f"⚠️ companion query failed (audit only): {error}")
+    for c in companions:
+        print(f"   companion (not bound by a receipt): {c['nvra']}")
+    return companions, error
+
+
 def get_container_config(container_type):
     """Get configuration based on container type (rhel or deb)"""
     if container_type == "rhel":
@@ -250,7 +379,10 @@ def get_container_config(container_type):
 
 
 def package_for(pkg, container_type):
-    """Resolve the platform-specific package name for a COLDFRONT_PACKAGES entry."""
+    """Resolve the platform-specific package name for a COLDFRONT_PACKAGES entry. In integration
+    mode the extension package is exactly the requested (validated) package."""
+    if INTEGRATION_REQUEST is not None and pkg["key"] == "coldfront-ext":
+        return INTEGRATION_REQUEST["package_name"]
     return pkg["rhel"] if container_type == "rhel" else pkg["deb"]
 
 
@@ -298,11 +430,13 @@ binary_ids = [f"{c}-{os.path.basename(b)}" for c, _t, b, _v in all_binary_combin
 
 
 def _get_container(container_name):
-    """Fetch a running container, skipping the test when unavailable."""
+    """Fetch a running container. A missing container skips a standalone run; in integration mode
+    it fails, because skips are reported separately and the verdict could still pass."""
     try:
         container = client.containers.get(container_name)
     except docker.errors.NotFound:
-        pytest.skip(f"Container {container_name} not found or not running.")
+        pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST,
+                                          f"Container {container_name} not found or not running.")
     assert container.status == "running"
     return container
 
@@ -364,6 +498,19 @@ def test_component_install(container_name, container_type, pkg):
     if not container_name:
         pytest.skip("No container defined in env")
 
+    if INTEGRATION_REQUEST is not None:
+        # Execution-side backstop: never install for a request this test cannot serve.
+        assert INTEGRATION_PROBLEM is None, f"integration request cannot be served: {INTEGRATION_PROBLEM}"
+        container = _get_container(container_name)
+        # The shared install step: the PostgreSQL server, pg_duckdb and the DuckDB extensions for
+        # the requested major (unpinned, same channel), then exactly the requested package (pinned,
+        # with checksum evidence), then the only-package check. Then the companions are reported.
+        pep_extension_checks.install_requested_extension(
+            container, container_type, INTEGRATION_REQUEST, pg_major_version, repo,
+            extra_prerequisites=companion_prerequisites(container_type, pg_major_version))
+        report_companions(container, container_type, INTEGRATION_REQUEST, repo)
+        return
+
     package = package_for(pkg, container_type)
     container = _get_container(container_name)
 
@@ -381,6 +528,8 @@ def test_component_install(container_name, container_type, pkg):
 @pytest.mark.parametrize("container_name,container_type,pkg", all_package_combinations, ids=package_ids)
 def test_component_upgrade(container_name, container_type, pkg):
     """Upgrade each coldfront package if UPGRADE=true"""
+    if INTEGRATION_REQUEST is not None:
+        pytest.skip("integration mode: the pinned requested package is never upgraded")
     if os.getenv("UPGRADE", "false").lower() != "true":
         pytest.skip("Skipping upgrade tests because UPGRADE=false in env")
 
@@ -419,6 +568,9 @@ def test_component_package_version(container_name, container_type, pkg):
     if not container_name:
         pytest.skip("No container defined in env")
 
+    if INTEGRATION_REQUEST is not None:
+        pytest.skip("integration mode: test_coldfront_identity checks the exact requested version")
+
     package = package_for(pkg, container_type)
     expected_version = pkg["version"][container_type]
     if not expected_version:
@@ -437,6 +589,28 @@ def test_component_package_version(container_name, container_type, pkg):
         print(f"✅ Platform detected: {platform}")
     except Exception as e:
         pytest.fail(f"Failed to verify {package} version: {str(e)}")
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_coldfront_identity(container_name, container_type):
+    """Integration mode: one consolidated identity verdict for the requested extension package
+    (install-before-identity, then the exact package-manager version; the extension has no binary
+    to probe). The evidence is persisted before any failure. Skipped in standalone mode."""
+    req = INTEGRATION_REQUEST
+    if req is None:
+        pytest.skip("integration mode only")
+
+    container_name = container_name.strip()
+    if not container_name:
+        pytest.skip("No container defined in env")
+
+    container = _get_container(container_name)
+
+    ev, problems = pep_integration_mode.record_identity(container, req)
+    if ev is None:
+        pytest.fail("; ".join(problems))
+    print(f"identity evidence ({req['package_name']}): {ev}")
+    assert not problems, "; ".join(problems)
 
 
 @pytest.mark.parametrize("container_name,container_type,pkg", all_package_combinations, ids=package_ids)
@@ -485,8 +659,10 @@ def test_verify_bundled_files(container_name, container_type, pkg):
             pytest.fail(f"{message}{details_str}")
 
     except Exception as e:
+        # No expected-output reference -> a standalone run skips; in integration mode it fails,
+        # because the verdict could still pass with this verification skipped.
         if "No expected file found" in str(e):
-            pytest.skip(str(e))
+            pep_extension_checks.skip_or_fail(INTEGRATION_REQUEST, str(e))
         else:
             pytest.fail(f"Failed to verify bundled files: {str(e)}")
 
@@ -739,6 +915,8 @@ def test_extension_version(container_name, container_type, extension, expected_v
     which is distinct from the package version — e.g. the coldfront package is
     1.0.0-beta2 while the coldfront extension reports 1.0.
     """
+    if INTEGRATION_REQUEST is not None:
+        pytest.skip("integration mode: test_coldfront_requested_extension checks the exact version")
     if not check_extensions:
         pytest.skip("Extension check disabled via env")
 
@@ -783,6 +961,48 @@ def test_extension_version(container_name, container_type, extension, expected_v
         f"expected '{expected_version}', got '{installed_version}'"
     )
     print(f"✅ Extension '{extension}' version {installed_version} matches expected {expected_version}")
+
+
+@pytest.mark.parametrize("container_name,container_type", all_containers)
+def test_coldfront_requested_extension(container_name, container_type):
+    """Integration mode: create coldfront (CASCADE creates pg_duckdb, its requires), then check that
+    the running server's coldfront.so and coldfront.control belong to the requested package and
+    the server runs the requested PostgreSQL major. Those ownership checks are the binding to the
+    requested package. The extension version is then compared with that control file's
+    default_version as a consistency check only: on a freshly initialized cluster CREATE EXTENSION
+    installs default_version, so the two can differ only on a reused cluster. Coldfront's release
+    workflow does not tie default_version to the tag (common.sh: the SQL version is independent of
+    the package version), so no version from the request is compared. Skipped in standalone mode,
+    where test_extension_version checks the configured version."""
+    req = INTEGRATION_REQUEST
+    if req is None:
+        pytest.skip("integration mode only")
+
+    container = _get_container(container_name.strip())
+    config = get_container_config(container_type)
+    pgbin, pguser = config["pgbin"], config["pguser"]
+
+    exit_code, output = pg_server_management.execute_psql_query(
+        container, pgbin, pgport, pguser, "CREATE EXTENSION IF NOT EXISTS coldfront CASCADE;")
+    assert exit_code == 0, f"CREATE EXTENSION coldfront failed: {output}"
+
+    ec, sharedir = pep_extension_checks.psql_value(
+        container, pgport, pguser, "SELECT setting FROM pg_config WHERE name = 'SHAREDIR';")
+    assert ec == 0 and sharedir.startswith("/"), f"SHAREDIR query failed: {sharedir}"
+    control = f"{sharedir}/extension/coldfront.control"
+    owners, raw = pep_extension_checks.library_owner(container, container_type, control)
+    assert owners == [req["package_name"]], (
+        f"{control} belongs to {raw!r}, not the requested {req['package_name']!r}")
+    ec, default_version = pep_extension_checks.psql_value(
+        container, pgport, pguser,
+        "SELECT default_version FROM pg_available_extensions WHERE name = 'coldfront';")
+    assert ec == 0 and default_version, f"coldfront default_version query failed: {default_version}"
+    print(f"✅ {control} belongs to {req['package_name']} (default_version {default_version})")
+
+    pep_extension_checks.verify_requested_extension(
+        container, container_type, req, ports=[pgport], pguser=pguser,
+        library="coldfront.so", extname="coldfront", pg_major=pg_major_version,
+        version_problem=pep_extension_checks.exact_version(default_version))
 
 
 @pytest.mark.parametrize(
@@ -833,8 +1053,9 @@ def binary_version(container_name, container_type, binary, expected_version):
 def test_binary_stripped(container_name, container_type, binary, expected_version):
     """Verify each shipped binary is a stripped ELF binary.
 
-    Runs 'file <binary>' and asserts the output contains 'stripped',
-    confirming debug symbols were removed at build time.
+    `file` prints "not stripped" for an unstripped binary, so a plain substring
+    check for "stripped" could never fail; the shared stripped_problem check
+    rejects "not stripped" and non-ELF files.
     """
     container_name = container_name.strip()
     if not container_name:
@@ -844,19 +1065,8 @@ def test_binary_stripped(container_name, container_type, binary, expected_versio
 
     print(f"\n--- Checking ELF strip status of {binary} on {container_name} ({container_type}) ---")
 
-    exit_code, output = container.exec_run(
-        ["bash", "-c", f"file {binary} 2>&1"],
-        user="root",
-    )
-    assert exit_code == 0, f"'file {binary}' failed: {output.decode().strip()}"
-
-    file_output = output.decode().strip()
-    print(f"   Output: {file_output}")
-
-    assert "stripped" in file_output.lower(), (
-        f"Binary {binary} does not appear to be stripped.\n"
-        f"'file' output: {file_output}"
-    )
+    problem = pep_extension_checks.stripped_problem(container, binary)
+    assert problem is None, problem
     print(f"✅ {binary} is stripped")
 
 

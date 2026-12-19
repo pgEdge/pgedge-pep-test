@@ -87,6 +87,14 @@
       "uncertified_reason": "RPM-only JIT bitcode companion; the vectorizer test does not install it or exercise JIT",
       "expected_binary_version": ""
     },
+    "coldfront": {
+      "pg_coupled": true,
+      "runtime_package_templates": {
+        "rpm": ["pgedge-coldfront_{pg}"],
+        "deb": ["pgedge-postgresql-{pg}-coldfront"]
+      },
+      "expected_binary_version": ""
+    },
     "mcp": {
       "allowed_runtime_package_names": ["pgedge-postgres-mcp"],
       "uncertified_runtime_package_names": ["pgedge-nla-cli", "pgedge-nla-web"],

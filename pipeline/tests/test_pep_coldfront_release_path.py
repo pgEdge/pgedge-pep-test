@@ -178,9 +178,9 @@ def test_a_pg19_build_is_an_explicit_pg_not_supported_gap():
 # --------------------------------------------------------------------------- leg outcomes
 IID = "coldfront-debian13-amd64-pg17-0123456789abcdef"
 PKG, PIN = "pgedge-postgresql-17-coldfront", "9.8.7-1.trixie"
-RUN_TOKEN = "100-1"
+RUN_TOKEN = "100-1"  # nosec B105 - synthetic GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT value, not a credential
 PLANNED, OTHER = "c" * 64, "e" * 64
-PASS_XML = ('<testsuite name="s" tests="3" failures="0" errors="0" skipped="0">'
+PASS_XML = ('<testsuite name="s" tests="3" failures="0" errors="0" skipped="0">'  # nosec B105 - synthetic JUnit fixture, not a credential
             '<testcase name="a"/><testcase name="b"/><testcase name="c"/></testsuite>')
 FAIL_XML = ('<testsuite name="s" tests="3" failures="1" errors="0" skipped="0">'
             '<testcase name="a"/><testcase name="b"><failure/></testcase><testcase name="c"/></testsuite>')

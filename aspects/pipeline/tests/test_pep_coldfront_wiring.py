@@ -15,7 +15,8 @@ receipt; a missing companion or a failed pinned install; only the requested cold
 installed; the identity step; CREATE EXTENSION coldfront, the ownership of its library and
 control file (the binding) and the server major, plus the extension-version consistency check;
 missing references failing in integration mode and skipping standalone; the strip check rejecting
-"not stripped"; and the expected file lists against the packaging at the caller's base
+"not stripped"; the README and LICENSE checks naming the requested package (the configured one
+standalone); and the expected file lists against the packaging at the caller's base
 (pgEdge/coldfront 302f6909).
 """
 import importlib.util
@@ -513,6 +514,42 @@ def test_the_strip_check_rejects_not_stripped(monkeypatch, file_out, ok):
         assert outcome == "passed", msg
     else:
         assert outcome == "failed" and ("is not stripped" in msg or "is not an ELF file" in msg), msg
+
+
+# --------------------------------------------------------------------------- readme and license paths
+def _doc_container(present):
+    """A container where ``test -s <path>`` succeeds only for the paths in ``present``."""
+    return _Container(lambda cmd: (0, "PRESENT\n") if cmd[-1].split()[2] in present else (1, ""))
+
+
+_CONFIGURED_16 = dict(_STANDALONE, COLDFRONT_PACKAGE="pgedge-coldfront_16",
+                      DEB_COLDFRONT_PACKAGE="pgedge-postgresql-16-coldfront")
+
+
+@pytest.mark.parametrize("env,ctype,container,readme,license_", [
+    (_RPM, "rhel", "rocky9-amd64", "/usr/share/doc/pgedge-coldfront_17/README.md",
+     "/usr/share/licenses/pgedge-coldfront_17/LICENSE.md"),
+    (_DEB, "deb", "debian13-amd64", "/usr/share/doc/pgedge-postgresql-17-coldfront/README.md.gz", None),
+    (_CONFIGURED_16, "rhel", "rocky9-amd64", "/usr/share/doc/pgedge-coldfront_16/README.md",
+     "/usr/share/licenses/pgedge-coldfront_16/LICENSE.md"),
+    (_CONFIGURED_16, "deb", "debian13-amd64", "/usr/share/doc/pgedge-postgresql-16-coldfront/README.md.gz", None),
+], ids=["integration-rpm", "integration-deb", "standalone-rpm", "standalone-deb"])
+def test_readme_and_license_paths_name_the_package_under_test(monkeypatch, env, ctype, container, readme, license_):
+    # The configured package (PG16) and the requested one (PG17) differ, and only the expected paths
+    # exist: integration mode checks the requested package's files, standalone the configured ones.
+    m = load(monkeypatch, env)
+    expected = [p for p in (readme, license_) if p]
+    fake = _doc_container(expected)
+    monkeypatch.setattr(m, "client", _Client(fake))
+    pkg = m.COLDFRONT_PACKAGES[0]
+    readme_outcome = _outcome(m.test_verify_readme_file, container, ctype, pkg)
+    license_outcome = _outcome(m.test_verify_license_file, container, ctype, pkg)
+    assert [cmd[-1].split()[2] for cmd in fake.cmds] == expected      # the paths checked
+    assert readme_outcome == ("passed", ""), readme_outcome[1]
+    if license_:
+        assert license_outcome == ("passed", ""), license_outcome[1]
+    else:                                                             # the DEB ships no license
+        assert license_outcome[0] == "skipped" and "ships no LICENSE file on deb" in license_outcome[1]
 
 
 # --------------------------------------------------------------------------- missing references

@@ -295,6 +295,12 @@ if INTEGRATION_REQUEST is not None:
     # packages are either companions it installs (pg_duckdb, the DuckDB extensions) or are not
     # certified by this caller (the Go tools, lakekeeper).
     COLDFRONT_PACKAGES = [p for p in COLDFRONT_PACKAGES if p["key"] == "coldfront-ext"]
+    # Its README and LICENSE paths name the requested package, as package_for does, not
+    # COLDFRONT_PACKAGE / DEB_COLDFRONT_PACKAGE. The DEB keeps its gzipped README and ships no license.
+    _requested = INTEGRATION_REQUEST["package_name"]
+    COLDFRONT_PACKAGES[0]["readme"] = {"rhel": f"/usr/share/doc/{_requested}/README.md",
+                                       "deb": f"/usr/share/doc/{_requested}/README.md.gz"}
+    COLDFRONT_PACKAGES[0]["license"]["rhel"] = f"/usr/share/licenses/{_requested}/LICENSE.md"
 
 
 def companion_prerequisites(container_type, pg_major):

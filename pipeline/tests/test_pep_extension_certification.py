@@ -1,11 +1,12 @@
-"""PG-coupled extensions without a series (snowflake, lolor, safesession, vectorizer) through the REAL policy,
+"""PG-coupled extensions without a series (snowflake, lolor, safesession, vectorizer, coldfront) through the REAL policy,
 request validation and certification chain (cert-plan reducer -> invocation planner -> cert-result
 reducer -> gate), against their REAL entries in aspects/pipeline/pep_capture_policy.json.
 
 Every PG-coupled entry without series_by_version_major is covered; PACKAGES pins that set, so
 registering such an extension is a deliberate one-line change here. What these prove, per extension:
   * the entry names exactly the packages its release workflow builds, with the RPM -llvmjit
-    companion reported as not certified (and why);
+    companion reported as not certified (and why); coldfront builds no -llvmjit package
+    (with_llvm=no), so for it an -llvmjit name is an ordinary package_not_allowed exclusion;
   * a request is accepted only for the package of its own family and PostgreSQL major, whatever the
     release version (the names carry no version or series), and every crossed, debug, uncertified
     or other-component package is rejected;
@@ -36,7 +37,10 @@ PACKAGES = {
     "safesession": ("pgedge-safesession_{pg}", "pgedge-postgresql-{pg}-safesession"),
     "lolor": ("pgedge-lolor_{pg}", "pgedge-postgresql-{pg}-lolor"),
     "vectorizer": ("pgedge-vectorizer_{pg}", "pgedge-postgresql-{pg}-vectorizer"),
+    "coldfront": ("pgedge-coldfront_{pg}", "pgedge-postgresql-{pg}-coldfront"),
 }
+# Extensions built without JIT bitcode (packaging builds with_llvm=no): no -llvmjit companion.
+NO_LLVMJIT = {"coldfront"}
 EXTENSIONS = sorted(c for c, e in PR.COMPONENT_POLICY.items()
                     if _pp.is_coupled(e) and "series_by_version_major" not in e)
 VERSIONS = ("1.0", "2.6.1", "9.8.7", "10.0.0")          # synthetic: names must not depend on them
@@ -87,6 +91,17 @@ def _member(comp, family, os_token, pg, *, suffix="", version="9.8.7", **kw):
     return SC.member(family, os_token, "amd64", name(comp, family, pg, suffix), version=version, **kw)
 
 
+def _assert_silently_not_allowed(cp, plan, decided, pkg):
+    """A name outside an entry with no -llvmjit template is a deliberate package_not_allowed policy
+    exclusion beside the valid target: recorded on the member in the cert-plan, never certified,
+    and neither listed as uncertified nor a coverage gap."""
+    members = [m for c in cp["cells"] for m in c["members"] if m["package_name"] == pkg]
+    assert [m["exclusion_reasons"] for m in members] == [["package_not_allowed"]]
+    assert plan["coverage_gaps"] == [] and plan["uncertified_runtime_packages"] == []
+    CG.assert_reconciles(cp, plan)
+    assert CG.outcomes(decided) == CLEAN
+
+
 # --------------------------------------------------------------------------- #
 # the registered set and each entry
 # --------------------------------------------------------------------------- #
@@ -98,6 +113,10 @@ def test_registered_series_less_extensions_are_exactly_the_pinned_set():
 def test_entry_names_the_built_packages_and_the_uncertified_llvmjit_companion(comp):
     entry = PR.COMPONENT_POLICY[comp]
     rpm, deb = PACKAGES[comp]
+    if comp in NO_LLVMJIT:
+        assert entry == {"pg_coupled": True, "runtime_package_templates": {"rpm": [rpm], "deb": [deb]},
+                         "expected_binary_version": ""}
+        return
     assert {k: v for k, v in entry.items() if k != "uncertified_reason"} == {
         "pg_coupled": True, "runtime_package_templates": {"rpm": [rpm], "deb": [deb]},
         "uncertified_runtime_package_templates": {"rpm": [rpm + "-llvmjit"]}, "expected_binary_version": ""}
@@ -136,6 +155,8 @@ def test_request_accepts_the_package_for_its_family_and_pg_major(comp, family, a
     (lambda c: {"package_name": "pgedge-ace"}, "package_not_allowed"),
 ], ids=["family", "pkg-pg", "req-pg", "llvmjit", "debuginfo", "spock", "flat"])
 def test_request_rejects_crossed_uncertified_and_unrelated_packages(comp, bad, why):
+    if comp in NO_LLVMJIT and why == "runtime_not_certified":
+        why = "package_not_allowed"                          # no -llvmjit template at all
     with pytest.raises(PR.RequestError, match=why):
         PR.normalize_request(_req(comp, **bad(comp)))
 
@@ -197,6 +218,9 @@ def test_mismatched_member_beside_the_valid_package_is_a_visible_member_gap(comp
         _member(comp, "rpm", "el-9", "17"),
         SC.member("rpm", "el-9", "amd64", bad(comp), version="9.8.7", sha="c" * 64, path="bad.rpm")])])
     assert SC.runs(plan) == [(name(comp, "rpm", "17"), "rpm", "17", "rocky9-amd64")]
+    if comp in NO_LLVMJIT and bad(comp).endswith("-llvmjit"):
+        _assert_silently_not_allowed(cp, plan, decided, bad(comp))
+        return
     assert CG.gaps(plan) == [("member", "rpm.el-9.amd64.pg17", bad(comp), P.GAP_MEMBER_REJECTED,
                               "%s; path=bad.rpm; native_arch=x86_64; sha256=cccccccccccc" % reason)]
     CG.assert_reconciles(cp, plan)
@@ -219,6 +243,9 @@ def test_llvmjit_companion_is_noted_with_its_reason_and_is_never_a_gap(comp):
     cp, plan, decided = certify(comp, [SC.cell("rpm", "el-9", "amd64", "17", [
         _member(comp, "rpm", "el-9", "17"),
         SC.member("rpm", "el-9", "amd64", jit, version="9.8.7", sha="e" * 64, path="jit.rpm")])])
+    if comp in NO_LLVMJIT:
+        _assert_silently_not_allowed(cp, plan, decided, jit)
+        return
     assert plan["coverage_gaps"] == []
     assert plan["uncertified_runtime_packages"] == [{
         "cell_id": "pepcell.v1.rpm.el-9.amd64.pg17", "family": "rpm", "os": "el-9", "arch": "amd64",

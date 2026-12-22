@@ -192,9 +192,15 @@ def init_cluster(container, pgbin, pgdata, pguser, guc_parameters=None,
     print(f"PGDATA: {pgdata}")
     print(f"PGBIN: {pgbin}")
 
-    # Remove existing data directory
+    # Remove existing data directory.
+    # Run as root, not pguser: a stale PGDATA left by an earlier run may be
+    # owned by root, and /tmp's sticky bit stops pguser from deleting files it
+    # does not own. If the directory survives, initdb aborts trying to fix its
+    # permissions ("could not change permissions of directory ... Operation not
+    # permitted"). Removing as root clears it regardless of owner; initdb then
+    # recreates it fresh as pguser under world-writable /tmp.
     print("Removing existing data directory...")
-    container.exec_run(f"rm -rf {pgdata}", user=pguser)
+    container.exec_run(f"rm -rf {pgdata}", user="root")
 
     # Build the initdb command
     initdb_cmd = f"{pgbin}/initdb -D {pgdata}"
